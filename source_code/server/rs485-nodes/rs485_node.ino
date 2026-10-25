@@ -511,6 +511,15 @@ unsigned long lastLoopAt = 0;
 unsigned long lastPollAt = 0;      // millis() of the last CMD_POLL received, addressed to us
 unsigned long lastPollGapMs = 0;   // elapsed time between the two most recent polls — see handleFrame()
 unsigned long bootAtMs = 0;        // millis() at the top of setup() — see CORE0_BOOT_GRACE_MS
+// Bench visibility for the RS485 link itself, printed by printBusStatus() —
+// so you can tell from USB serial alone whether this node is transmitting
+// (announcesSent) and whether its receive path sees the bus at all
+// (rxBytesTotal climbs whenever the Pi talks to ANY node, not just this one).
+unsigned long announcesSent = 0;
+unsigned long rxBytesTotal = 0;
+unsigned long validFramesSeen = 0;  // CRC-good frames on the bus, any address
+unsigned long lastBusStatusAt = 0;
+const unsigned long BUS_STATUS_INTERVAL_MS = 5000;
 
 // ── CRC8 (poly 0x07) — must match crc8() in rs485.js ──────────────
 uint8_t crc8(const uint8_t* data, size_t len) {
@@ -526,7 +535,7 @@ uint8_t crc8(const uint8_t* data, size_t len) {
 
 // ── Debug log relay — see GET_LOG in this file's header ────────────
 const uint8_t LOG_BUFFER_LINES = 8;
-const uint8_t LOG_LINE_MAX_LEN = 30; // must match rs485.js's LOG_LINE payload budget
+const uint8_t LOG_LINE_MAX_LEN = 56; // 1 + this must fit MAX_PAYLOAD_LEN (60) — see rs485.js's LOG_LINE
 char logBuffer[LOG_BUFFER_LINES][LOG_LINE_MAX_LEN + 1];
 uint8_t logHead = 0, logCount = 0;
 
@@ -544,8 +553,13 @@ void logLine(const char* fmt, ...) {
   // the oldest and advance logHead past it (drop it), rather than block
   // or grow. (logHead+logCount)%N lands exactly on logHead once full,
   // which is what makes the overwrite-oldest behavior fall out for free.
+  // The Pi already tags relayed lines with [Node:<name>], so the
+  // "[RS485 Node] " prefix only costs relay characters there.
+  static const char PREFIX[] = "[RS485 Node] ";
+  const char* relayed = formatted;
+  if (strncmp(relayed, PREFIX, sizeof(PREFIX) - 1) == 0) relayed += sizeof(PREFIX) - 1;
   uint8_t writeIdx = (logHead + logCount) % LOG_BUFFER_LINES;
-  strncpy(logBuffer[writeIdx], formatted, LOG_LINE_MAX_LEN);
+  strncpy(logBuffer[writeIdx], relayed, LOG_LINE_MAX_LEN);
   logBuffer[writeIdx][LOG_LINE_MAX_LEN] = '\0';
   if (logCount < LOG_BUFFER_LINES) logCount++;
   else logHead = (logHead + 1) % LOG_BUFFER_LINES;
@@ -578,7 +592,7 @@ bool popLogLine(char* out) {
 // was asked for — a full trail of the node's own health right up to the
 // last line it ever managed to print before going silent.
 void diagPrint(const char* fmt, ...) {
-  char formatted[130];
+  char formatted[240];
   va_list args;
   va_start(args, fmt);
   vsnprintf(formatted, sizeof(formatted), fmt, args);
@@ -590,13 +604,14 @@ void diagPrint(const char* fmt, ...) {
 // Core 0 only — see this file's header.
 void sendFrame(uint8_t addr, uint8_t cmd, const uint8_t* payload, uint8_t len) {
   uint8_t head[3] = { addr, cmd, len };
-  uint8_t crcInput[3 + 32];
+  uint8_t crcInput[3 + 60]; // 60 == MAX_PAYLOAD_LEN (declared further down)
   memcpy(crcInput, head, 3);
   if (len > 0) memcpy(crcInput + 3, payload, len);
   uint8_t crc = crc8(crcInput, 3 + len);
 
   digitalWrite(RS485_DE_RE_PIN, HIGH); // transmit mode
   delayMicroseconds(50);
+  unsigned long txStartUs = micros();
   Serial1.write(SYNC);
   Serial1.write(head, 3);
   if (len > 0) Serial1.write(payload, len);
@@ -617,8 +632,20 @@ void sendFrame(uint8_t addr, uint8_t cmd, const uint8_t* payload, uint8_t len) {
   // is pure arithmetic against a timer — it cannot hang regardless of
   // what the UART peripheral's internal state does, and DE/RE dropping
   // back to receive is now unconditional.
+  //
+  // The deadline is measured from the FIRST write, not from when write()
+  // returns: Serial1.write() blocks on the UART's 32-byte hardware FIFO, so
+  // for a frame over 32B it returns with most of the frame already sent.
+  // Waiting a full frame time AFTER it returned held DE ~10ms past the
+  // last stop bit on 35-36B frames (REPORT with 6 readings, a full
+  // LOG_LINE) — longer than the Pi takes to start its next frame, so the
+  // two drivers fought and every node on the bus saw that next frame as
+  // a CRC mismatch / frame stall. The margin must stay well under the
+  // Pi's ~1ms minimum turnaround.
   uint8_t frameLen = 4 + len + 1; // sync+addr+cmd+len header (4) + payload + crc
-  delayMicroseconds((unsigned long)frameLen * 1200UL); // ~1.04ms/byte at 9600 baud (10 bit-times/byte), ~15% margin
+  unsigned long txDurationUs = (unsigned long)frameLen * 10UL * 1000000UL / BAUD_RATE + 300;
+  unsigned long elapsedUs = micros() - txStartUs;
+  if (elapsedUs < txDurationUs) delayMicroseconds(txDurationUs - elapsedUs);
   digitalWrite(RS485_DE_RE_PIN, LOW); // back to receive — unconditional, never gated on a hardware flag
 }
 
@@ -627,6 +654,28 @@ void sendAnnounce() {
   memcpy(payload, uniqueId, 8);
   payload[8] = HAS_SCD41 ? 0x03 : 0x01; // capability bitmask, informational only today
   sendFrame(0x00, CMD_ANNOUNCE, payload, 9);
+  announcesSent++;
+  diagPrint("[RS485 Node] ANNOUNCE #%lu sent (unconfigured, waiting for the Console to assign an address)", announcesSent);
+}
+
+// Serial-only (diagPrint), same reasoning as printDiagnostics(). Runs on
+// its own timer, NOT per-poll like printDiagnostics() — that one only ever
+// fires when the Pi polls this node, so an unconfigured or unreachable
+// node used to be completely silent over USB.
+void printBusStatus() {
+  char idHex[17];
+  for (int i = 0; i < 8; i++) snprintf(idHex + i * 2, 3, "%02x", uniqueId[i]);
+  unsigned long now = millis();
+  char pollAgo[16];
+  if (lastPollAt) snprintf(pollAgo, sizeof(pollAgo), "%lus", (now - lastPollAt) / 1000);
+  else strcpy(pollAgo, "never");
+  diagPrint("[RS485 Node] bus: addr=%d%s id=%s announces=%lu rxBytes=%lu validFrames=%lu polls=%lu lastPollAgo=%s crcFail=%lu stalls=%lu",
+    busAddress, busAddress == 0x00 ? " (UNCONFIGURED, announcing)" : " (configured, NOT announcing)",
+    idHex, announcesSent, rxBytesTotal, validFramesSeen, pollsReceived, pollAgo,
+    crcFailures, frameStalls);
+  if (rxBytesTotal == 0 && now - bootAtMs > 15000) {
+    diagPrint("[RS485 Node] bus: WARNING — zero bytes received in %lus. RX path (GP1 <- RO) or module power/A-B likely not connected.", (now - bootAtMs) / 1000);
+  }
 }
 
 void appendReading(uint8_t* payload, uint8_t& offset, uint8_t type, float value) {
@@ -734,6 +783,7 @@ unsigned long lastSensorReadAttempt = 0;
 // physically removed/dead sensor gets caught and marked stale within
 // well under a minute instead of never.
 const unsigned long SCD41_READ_TIMEOUT_MS = 30000;
+unsigned long lastScd41RestartAtMs = 0; // core 1 only — rate-limits the restart below to once per SCD41_READ_TIMEOUT_MS
 
 void readSensorsOnCore1() {
   bool bmeReadyLocal, scd41ReadyLocal;
@@ -789,6 +839,8 @@ void readSensorsOnCore1() {
 
   unsigned long now = millis();
   unsigned long bmeFailStreakNow = 0, scd41FailStreakNow = 0;
+  bool restartScd41 = false;
+  unsigned long scd41SilentMs = 0;
   critical_section_enter_blocking(&sharedLock);
   if (bmeReadyLocal) {
     shared.lastBmeReadMs = bmeMs;
@@ -856,16 +908,29 @@ void readSensorsOnCore1() {
     }
   } else if (HAS_SCD41 && scd41ReadyLocal && shared.lastGoodCo2AtMs != 0
              && now - shared.lastGoodCo2AtMs > SCD41_READ_TIMEOUT_MS) {
+    // Deliberately NOT counted in scd41FailStreak: this condition stays
+    // true on every 2s cycle, so counting it fired i2cBusRecovery() every
+    // cycle forever, and a bus recovery can't help anyway — an SCD41 that
+    // browned out/reset has simply stopped measuring and needs its
+    // periodic measurement restarted, which is what this does instead.
     shared.co2Ok = false;
-    shared.scd41FailTotal++;
-    shared.scd41FailStreak++;
     if (!bmeReadyLocal) { shared.humidityOk = false; shared.tempOk = false; }
+    if (now - lastScd41RestartAtMs >= SCD41_READ_TIMEOUT_MS) {
+      lastScd41RestartAtMs = now;
+      shared.scd41FailTotal++;
+      restartScd41 = true;
+      scd41SilentMs = now - shared.lastGoodCo2AtMs;
+    }
   }
   scd41FailStreakNow = shared.scd41FailStreak;
   critical_section_exit(&sharedLock);
 
   if (bmeReadyLocal && !bmeOk) logLine("[RS485 Node] BME680 read failed (%lums, streak %lu)", bmeMs, bmeFailStreakNow);
   if (HAS_SCD41 && scd41ReadyLocal && co2DataReady && !co2Ok) logLine("[RS485 Node] SCD41 read failed (%lums, streak %lu)", scdMs, scd41FailStreakNow);
+  if (restartScd41) {
+    bool restarted = scd41.stopPeriodicMeasurement() && scd41.startPeriodicMeasurement();
+    logLine("[RS485 Node] SCD41 no data %lus, restart %s", scd41SilentMs / 1000, restarted ? "sent" : "FAILED (no I2C ACK)");
+  }
 
   if (bmeFailStreakNow >= I2C_FAIL_RECOVERY_THRESHOLD || scd41FailStreakNow >= I2C_FAIL_RECOVERY_THRESHOLD) i2cBusRecovery();
 }
@@ -1123,7 +1188,7 @@ void saveAddressToEEPROM(uint8_t addr) {
 }
 
 // ── Receive + dispatch ─────────────────────────────────────────────
-uint8_t rxBuf[64];
+uint8_t rxBuf[128]; // a full-length LOG_LINE from another node is 62B on the wire
 uint8_t rxLen = 0;
 
 // Resync safety net, mirrors the Pi-side master's identical fix in
@@ -1144,6 +1209,7 @@ unsigned long awaitingFrameSince = 0;
 
 void pollSerial() {
   while (Serial1.available()) {
+    rxBytesTotal++;
     if (rxLen < sizeof(rxBuf)) rxBuf[rxLen++] = Serial1.read();
     else { rxLen = 0; awaitingFrame = false; } // overflow, drop and resync on next SYNC byte
   }
@@ -1183,6 +1249,7 @@ void pollSerial() {
   uint8_t* payload = rxBuf + 4;
 
   if (crc == receivedCrc) {
+    validFramesSeen++;
     handleFrame(addr, cmd, payload, len);
   } else {
     crcFailures++;
@@ -1424,7 +1491,12 @@ void printDiagnostics() {
 // ── Setup (core 0) ─────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
-  delay(100);
+  // Native USB serial drops anything printed before the host finishes
+  // enumerating the port — at the old 100ms, the boot banner (including the
+  // address) was always lost. 1s gives the monitor time to attach. The
+  // watchdog isn't armed until later in setup(), and bootAtMs is set after
+  // this, so neither the watchdog nor CORE0_BOOT_GRACE_MS is affected.
+  delay(1000);
   bootAtMs = millis();
 
   // MUST happen before core 1 ever starts touching sharedLock/logLock —
@@ -1450,7 +1522,9 @@ void setup() {
 
   rp2040.wdt_begin(WATCHDOG_TIMEOUT_MS); // see WATCHDOG_TIMEOUT_MS's comment above
 
-  logLine("[RS485 Node] Boot complete. Address: %d", busAddress);
+  logLine("[RS485 Node] Boot complete. Address: %d%s", busAddress, busAddress == 0x00 ? " (unconfigured — will announce every 5s)" : "");
+  printBusStatus();
+  lastBusStatusAt = millis();
   // Core 1 (setup1()/loop1()) starts automatically once this returns.
 }
 
@@ -1510,5 +1584,10 @@ void loop() {
   if (busAddress == 0x00 && millis() - lastAnnounce >= ANNOUNCE_INTERVAL_MS) {
     lastAnnounce = millis();
     sendAnnounce();
+  }
+
+  if (millis() - lastBusStatusAt >= BUS_STATUS_INTERVAL_MS) {
+    lastBusStatusAt = millis();
+    printBusStatus();
   }
 }

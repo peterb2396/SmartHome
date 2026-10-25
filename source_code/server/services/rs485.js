@@ -279,7 +279,8 @@
  * 0x86 FW_ACK    (node→master) — payload: [stage 1B][ok 1B][seq u16 — only
  *                  meaningful for stage=1, echoes the chunk seq].
  * 0x87 LOG_LINE  (node→master) — payload: [hasLine 1B][text...] (up to
- *                  30B, UTF-8/ASCII). hasLine=0 with no text means nothing
+ *                  56B, UTF-8/ASCII; older firmware sends up to 30B).
+ *                  hasLine=0 with no text means nothing
  *                  was queued this poll.
  */
 
@@ -526,11 +527,19 @@ const pollingAddresses = new Set();
 // (immediately, if the bus is free) with a `release` function the caller
 // MUST call exactly once — on every resolution path (success, timeout,
 // mock mode) — or every later queued caller waits forever.
+//
+// Released BUS_TURNAROUND_MS late: the Pi has the full reply in hand
+// before the replying node has dropped its driver enable. rs485_node.ino
+// firmware before the sendFrame() timing fix held DE ~10ms past its last
+// byte on 35-36B frames, and the next exchange's frame, written the
+// instant the lock freed, collided with it — every node then logged that
+// frame as a CRC mismatch / frame stall, and its target missed the poll.
+const BUS_TURNAROUND_MS = 12;
 let busLockTail = Promise.resolve();
 function acquireBusLock() {
   let release;
   const lockPromise = new Promise((resolve) => { release = resolve; });
-  const acquired = busLockTail.then(() => release);
+  const acquired = busLockTail.then(() => () => setTimeout(release, BUS_TURNAROUND_MS));
   busLockTail = busLockTail.then(() => lockPromise);
   return acquired;
 }
