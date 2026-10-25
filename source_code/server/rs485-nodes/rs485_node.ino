@@ -256,6 +256,7 @@
 #include "Adafruit_BME680.h"
 #include "pico/unique_id.h"
 #include "hardware/watchdog.h"      // watchdog_caused_reboot() — see the boot diagnostics in setup()
+#include "hardware/uart.h"          // takeRxErrors()
 #include "pico/critical_section.h"  // cross-core lock for `shared` and the log ring buffer — see this file's header
 
 // ── Config — edit if your wiring differs ──────────────────────────
@@ -1207,6 +1208,24 @@ const unsigned long FRAME_STALL_MS = 500; // a full 30B frame takes ~30ms at 960
 bool awaitingFrame = false;
 unsigned long awaitingFrameSince = 0;
 
+// What the UART saw since the last call. arduino-pico's RX IRQ silently
+// discards bytes that arrive with a framing or break error (a second
+// driver on the wire mid-byte), and bytes past its 32-entry RX queue —
+// a frame that comes up short leaves no other trace of which happened.
+// Read from the raw interrupt status, which latches regardless of the IRQ
+// mask and which the core's handler never clears for these bits.
+const uint8_t RXERR_FE = 1, RXERR_BR = 2, RXERR_OV = 4;
+uint8_t takeRxErrors() {
+  uart_hw_t* hw = uart_get_hw(uart0); // Serial1 == UART0 (GP0/GP1)
+  uint32_t ris = hw->ris;
+  hw->icr = UART_UARTICR_FEIC_BITS | UART_UARTICR_BEIC_BITS | UART_UARTICR_PEIC_BITS | UART_UARTICR_OEIC_BITS;
+  uint8_t errs = 0;
+  if (ris & UART_UARTRIS_FERIS_BITS) errs |= RXERR_FE;
+  if (ris & UART_UARTRIS_BERIS_BITS) errs |= RXERR_BR;
+  if (Serial1.overflow() || (ris & UART_UARTRIS_OERIS_BITS)) errs |= RXERR_OV;
+  return errs;
+}
+
 void pollSerial() {
   while (Serial1.available()) {
     rxBytesTotal++;
@@ -1237,7 +1256,9 @@ void pollSerial() {
       rxLen -= 1;
       awaitingFrame = false;
       frameStalls++;
-      logLine("[RS485 Node] Frame stall — dropped 1 byte to resync (stall #%lu)", frameStalls);
+      uint8_t e = takeRxErrors();
+      logLine("[RS485 Node] Frame stall, dropped 1B (#%lu) fe=%d br=%d ov=%d", frameStalls,
+        !!(e & RXERR_FE), !!(e & RXERR_BR), !!(e & RXERR_OV));
     }
     return;
   }
@@ -1248,12 +1269,15 @@ void pollSerial() {
   uint8_t receivedCrc = rxBuf[4 + len];
   uint8_t* payload = rxBuf + 4;
 
+  uint8_t e = takeRxErrors();
   if (crc == receivedCrc) {
     validFramesSeen++;
     handleFrame(addr, cmd, payload, len);
   } else {
     crcFailures++;
-    logLine("[RS485 Node] CRC mismatch (got %02X expected %02X, cmd=%02X len=%d) — dropped (failure #%lu)", receivedCrc, crc, cmd, len, crcFailures);
+    // Kept within LOG_LINE_MAX_LEN so the error flags survive the relay.
+    logLine("[RS485 Node] CRC mismatch got=%02X exp=%02X cmd=%02X len=%d fe=%d br=%d ov=%d", receivedCrc, crc, cmd, len,
+      !!(e & RXERR_FE), !!(e & RXERR_BR), !!(e & RXERR_OV));
   }
 
   uint8_t frameLen = 4 + len + 1;

@@ -864,6 +864,13 @@ function checkFrameStall() {
   awaitingFrameSince = null;
 }
 
+// A reply nobody is waiting for means it arrived after its request timed
+// out (or a node transmitted out of turn) — either way it was on the wire
+// while the Pi had already moved on to the next exchange, i.e. a collision.
+function warnUnsolicited(addr, cmd) {
+  console.warn(`[RS485] Unsolicited reply cmd=0x${cmd.toString(16)} from addr=${addr} — no request pending (late reply or out-of-turn TX)`);
+}
+
 function handleFrame(addr, cmd, payload) {
   if (cmd === CMD.ANNOUNCE && addr === 0x00) {
     const uniqueId = payload.subarray(0, 8).toString('hex');
@@ -879,12 +886,15 @@ function handleFrame(addr, cmd, payload) {
       if (typeName) readings.push({ type: typeName, value });
     }
     const resolve = pendingReportResolvers.get(addr);
-    if (resolve) { resolve(readings); pendingReportResolvers.delete(addr); }
+    if (!resolve) { warnUnsolicited(addr, cmd); return; }
+    resolve(readings);
+    pendingReportResolvers.delete(addr);
     return;
   }
   if (cmd === CMD.DIAL_STATE) {
     const resolve = pendingDialResolvers.get(addr);
-    if (!resolve || payload.length < 8) return;
+    if (!resolve) { warnUnsolicited(addr, cmd); return; }
+    if (payload.length < 8) return;
     resolve({
       mode: payload[0],
       newTargetF: payload.readFloatLE(1),
@@ -911,7 +921,8 @@ function handleFrame(addr, cmd, payload) {
   }
   if (cmd === CMD.LOG_LINE) {
     const resolve = pendingLogResolvers.get(addr);
-    if (!resolve || payload.length < 1) return;
+    if (!resolve) { warnUnsolicited(addr, cmd); return; }
+    if (payload.length < 1) return;
     const hasLine = !!payload[0];
     resolve(hasLine ? payload.subarray(1).toString('utf8').replace(/\0+$/, '') : null);
     pendingLogResolvers.delete(addr);
