@@ -68,6 +68,11 @@ export const updateMaintenanceTask = (id, body) => api.patch(`/maintenance/task/
 export const deleteMaintenanceTask = (id) => api.delete(`/maintenance/task/${id}`);
 export const completeMaintenanceTask = (id) => api.post(`/maintenance/task/${id}/complete`);
 
+// Laundry (dryer lint-trap reminder)
+export const getLaundry          = () => api.get("/laundry");
+export const setLaundryThreshold = (lintThreshold) => api.post("/laundry/threshold", { lintThreshold });
+export const resetLaundry        = () => api.post("/laundry/reset");
+
 // ── Console ──────────────────────────────────────────────────────────────────
 export const getConsoleNodes    = () => api.get("/console/nodes");
 export const configureConsoleNode = (uniqueId, body) => api.post(`/console/nodes/${uniqueId}/configure`, body);

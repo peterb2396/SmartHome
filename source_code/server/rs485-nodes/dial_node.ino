@@ -4,12 +4,12 @@
  * This board is a pure I2C PERIPHERAL — it carries NO RS485 logic at all
  * and doesn't need to know that bus exists. It's an accessory of a
  * standard mass-produced RS485 sensor node (server/rs485-nodes/
- * rs485_node.ino), exactly like that node's BME680/SCD41 sensors are —
+ * rs485_node/src/modules/ClimateSensors.h), exactly like that node's BME680/SCD41 sensors are —
  * connected via the SAME I2C bus, GND, and 5V rail as those sensors, at
  * its own fixed address (DIAL_I2C_ADDR). That RP2040 board is the one
  * that actually speaks RS485 to the Pi; it relays POLL_DIAL pushes to
  * this dial over I2C and relays this dial's reply back — a byte-for-byte
- * proxy (see rs485_node.ino's bridgeDialPoll()), so the two payload
+ * proxy (see rs485_node/src/modules/DialBridge.h's bridgeDialPoll()), so the two payload
  * structs below are the ONLY protocol contract this file has with
  * anything else, and they're identical to what used to go over RS485
  * directly. No bus address, no commissioning, no ANNOUNCE/ASSIGN — this
@@ -33,7 +33,7 @@
  * never an isolated link; it's a tap directly onto this board's own
  * already-mastered internal I2C bus. Wiring the RP2040 onto it as a
  * SECOND active master (the original design) caused a real two-master
- * collision — see rs485_node.ino's header for the full real-hardware
+ * collision — see rs485_node/src/modules/DialBridge.h's header for the full real-hardware
  * evidence that pinned this down (fresh replacement hardware reproduced
  * it, a powered-off short check found nothing, and unplugging the dial
  * alone immediately restored the RP2040's own separate SCD41 sensor,
@@ -44,12 +44,12 @@
  * pollRp2040() below.
  *
  * ── Faults/maintenance — deliberately non-blocking ─────────────────
- * A small ambient badge (see drawStatusBadge()) appears on the Clock,
- * Thermostat, and Music Volume (internally still SCREEN_SOUND/"sound" in
- * identifiers — only the user-facing menu label changed, see
- * showMenuScreen()) screens whenever faultCount or maintenanceDueCount is
+ * A small ambient badge (see drawStatusBadge()) appears on the Clock and
+ * Thermostat screens whenever faultCount or maintenanceDueCount is
  * nonzero — glanceable, never a popup/modal, never gates input. The menu
- * has 3 items (Home, Music Volume, Thermostat) under normal conditions —
+ * has 3 items (Home, Spotify Zone On/Off, Thermostat) under normal
+ * conditions — the Spotify item isn't a screen, selecting it toggles the
+ * zone's Spotify gate in place (see toggleSpotifyZoneLocked()) —
  * a 4th item ("Status") appears ONLY while faultCount or
  * maintenanceDueCount is nonzero (see statusItemVisible()/
  * menuItemCount()), so there's nothing to check when nothing's wrong.
@@ -62,7 +62,7 @@
  * from the dial when something's due (see maintenanceDoneBtnEventCb()) —
  * the one tapEvent this dial sends that's actually acted on server-side
  * outside of the Spotify toggle. Every existing control (rotate to adjust
- * target/volume, tap to toggle Spotify) works completely unchanged
+ * target, the menu's Spotify Zone item) works completely unchanged
  * regardless of fault/maintenance state — this dial has no concept of
  * "locked out," by design, per explicit ask: it has to stay usable to
  * adjust a zone even mid-fault.
@@ -73,7 +73,7 @@
  *     physical knob with press)
  *   No separate transceiver/step-down needed on this board — 5V, GND, and
  *     I2C all come from the paired RP2040 node's existing LM2596 + bus
- *     wiring (see rs485_node.ino's wiring section for its side of this).
+ *     wiring (see rs485_node/src/modules/DialBridge.h's wiring section for its side of this).
  *     The CrowPanel's own USB-C input can still be used for
  *     flashing/debugging, but isn't the intended power source in the
  *     field.
@@ -105,10 +105,10 @@
  *               bus (touch, PCF8574, AND the RP2040) — see this file's
  *               header for why. The RP2040 side must NOT be on ITS
  *               sensor I2C bus (i2c0/BME680/SCD41) — it needs its own
- *               separate i2c1 peripheral; see rs485_node.ino's wiring
+ *               separate i2c1 peripheral; see rs485_node/src/modules/DialBridge.h's wiring
  *               section for those pins.
  *
- * ── I2C protocol (must match rs485_node.ino's DIAL_I2C_ADDR/
+ * ── I2C protocol (must match rs485_node/src/modules/DialBridge.h's DIAL_I2C_ADDR/
  *    DIAL_PUSH_LEN/DIAL_I2C_REPLY_LEN, and rs485.js's POLL_DIAL/DIAL_STATE
  *    — see that file's header for the authoritative spec, and its "SCD41-
  *    on-the-dial-cable relay" section for what's appended after the
@@ -125,7 +125,7 @@
  * never renders fault/maintenance TEXT, just flags "go check the app."
  * Bytes 27-47 (Clock/weather screen): weekday/month/day (1B each),
  * weatherCategory (1B: 0=clear,1=partlyCloudy,2=cloudy,3=fog,4=drizzle,
- * 5=rain,6=snow,7=thunderstorm — see rs485.js's astro.js weatherCategory()
+ * 5=rain,6=snow,7=thunderstorm,8=clearNight,9=partlyCloudyNight — see rs485.js's astro.js weatherCategory()
  * for the WMO-code mapping this simplifies), rainHour (1B: hour-of-day
  * rain first expected TODAY, 255=none), forecastValidMask (1B: bit0=+3h
  * point present, bit1=+6h, bit2=+9h), then 3x 5B forecast points
@@ -144,8 +144,10 @@
  * server did, so without this a fresh firmware upload could sit unnoticed
  * for hours after a restart.
  *
- * Reply (RP2040 read, 8B): mode (1B: 0=thermostat, 1=sound) + newTargetF
- * (float32) + changed (1B) + tapEvent (1B) + newVolumePercent (1B).
+ * Reply (RP2040 read, 8B): mode (1B: 0=thermostat, 1=sound — always 0
+ * since the Music Volume screen was removed, so this dial never reports a
+ * volume change) + newTargetF (float32) + changed (1B) + tapEvent (1B) +
+ * newVolumePercent (1B, just echoes the last push).
  * newTargetF/newVolumePercent are always this board's own locally-tracked
  * ABSOLUTE values (never deltas) — the push carries the current value
  * down every cycle specifically so a dropped exchange can't cause drift;
@@ -154,7 +156,7 @@
  * tapEvent: 0=none, 1=wake, 2=menuSelect, 4=returnToMenu (tapped/pressed
  * on Thermostat or Status — purely local navigation, never acted on
  * server-side). 3=toggle Spotify-enabled for this dial's sound zone —
- * only acted on when mode=sound. That's strictly a Spotify on/off gate;
+ * sent by the menu's Spotify Zone item. That's strictly a Spotify on/off gate;
  * it never touches override inputs. 5=markMaintenanceDone — the Status
  * screen's "Mark Done" button (only shown while maintenanceDueCount > 0);
  * acted on server-side regardless of mode, see rs485.js's pollAllDials().
@@ -171,7 +173,7 @@
 #include <Update.h>
 // Only needed on a build where the SCD41 is soldered to this board's own
 // I2C bus (shares the wire pair with the RP2040 link) instead of being
-// wired to the RP2040's own I2C0 — see rs485_node.ino's header ("SCD41-
+// wired to the RP2040's own I2C0 — see rs485_node/src/modules/DialBridge.h's header ("SCD41-
 // on-the-dial-cable relay") for the real hardware reason this exists.
 #include <SparkFun_SCD4x_Arduino_Library.h>
 
@@ -179,7 +181,7 @@
 // nodes use) ─────────────────────────────────────────────────────────
 // This board has no RS485/I2C path back to the Pi at all — it's a pure
 // I2C peripheral of its paired RP2040 node (see this file's header), so
-// it can't be pushed to the way rs485_node.ino/zone_audio_node.ino are.
+// it can't be pushed to the way the rs485_node boards are.
 // It DOES have real WiFi hardware on-chip (every ESP32-S3 does, this
 // isn't board-variant-dependent), so it pulls its own updates instead —
 // see checkForOTA() below.
@@ -197,7 +199,7 @@ const char* OTA_SERVER_HOST = "server.153home.online"; // same host the rest of 
 // the Console's firmware panel — see server/services/firmwareUpdate.js's
 // getLatestDialFirmware() for the exact naming convention this is
 // compared against.
-const char* FIRMWARE_VERSION = "1.1.5";
+const char* FIRMWARE_VERSION = "1.2.2";
 const unsigned long OTA_CHECK_INTERVAL_MS = 6UL * 60 * 60 * 1000; // every 6 hours
 const unsigned long OTA_FIRST_CHECK_DELAY_MS = 30000; // wait until well after boot — see checkForOTA()'s comment on why this blocks loop()
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 8000; // don't hang indefinitely if WiFi's unavailable
@@ -242,7 +244,7 @@ const int ENCODER_PIN_B = 4;
 // see this file's header on why this board is now the master of this
 // link, over the SAME Wire (I2C_SDA_PIN/I2C_SCL_PIN above) already used
 // for touch/PCF8574, not a second bus.
-const uint8_t DIAL_I2C_ADDR = 0x42; // MUST match rs485_node.ino's DIAL_I2C_ADDR
+const uint8_t DIAL_I2C_ADDR = 0x42; // MUST match rs485_node/src/modules/DialBridge.h's DIAL_I2C_ADDR
 const uint8_t DIAL_PUSH_LEN = 48;   // MUST match rs485.js's POLL_DIAL payload size
 // One extra byte beyond DIAL_PUSH_LEN, i2c1-ONLY (never goes out over
 // RS485) — bit0 set means the paired RP2040's own PIR (see its HAS_PIR)
@@ -251,17 +253,17 @@ const uint8_t DIAL_PUSH_LEN = 48;   // MUST match rs485.js's POLL_DIAL payload s
 // link's own poll rate) — completely independent of, and much faster
 // than, the Pi's 10s POLL_DIAL cadence, and never gated by time of day
 // (that gate only applies server-side, to the foyer light this same PIR
-// also drives — see rs485.js/gpio.js). Must match rs485_node.ino's own
+// also drives — see rs485.js/gpio.js). Must match rs485_node/src/modules/DialBridge.h's own
 // DIAL_I2C_PUSH_LEN exactly.
 const uint8_t DIAL_I2C_PUSH_LEN = DIAL_PUSH_LEN + 1;
 
 // The i2c1 exchange with the RP2040 carries more than what goes out over
-// RS485 — see rs485_node.ino's header ("SCD41-on-the-dial-cable relay").
+// RS485 — see rs485_node/src/modules/DialBridge.h's header ("SCD41-on-the-dial-cable relay").
 // Bytes 0-7 are the original reply (mode/newTargetF/changed/tapEvent/
 // newVolumePercent, matching rs485.js's DIAL_STATE payload exactly — the
 // RP2040 forwards just this slice on unchanged); bytes 8-20 are new:
 // sensorValid (1B) + tempF/humidity/co2 (float32 each). Must match
-// rs485_node.ino's own DIAL_I2C_REPLY_LEN and onDialI2CReceive() byte
+// rs485_node/src/modules/DialBridge.h's own DIAL_I2C_REPLY_LEN and onDialI2CReceive() byte
 // layout exactly.
 const uint8_t DIAL_I2C_REPLY_LEN = 21;
 
@@ -269,13 +271,13 @@ const uint8_t DIAL_I2C_REPLY_LEN = 21;
 // board's own bus (see the include above). Fixed I2C address, same chip
 // the RP2040 side would otherwise talk to directly.
 SCD4x scd41;
-const unsigned long SCD41_READ_INTERVAL_MS = 2000; // mirrors rs485_node.ino's own SENSOR_READ_INTERVAL_MS — the chip only produces a new reading every ~5s regardless of how often this asks
+const unsigned long SCD41_READ_INTERVAL_MS = 2000; // mirrors rs485_node/src/modules/ClimateSensors.h's own SENSOR_READ_INTERVAL_MS — the chip only produces a new reading every ~5s regardless of how often this asks
 unsigned long lastScd41ReadAttempt = 0;
 unsigned long lastGoodScd41AtMs = 0; // millis() at the last successful readMeasurement() — see readScd41()'s timeout comment
 bool scd41Ready = false;      // found at setup() — never changes after
 bool scd41ValueOk = false;    // latest reading actually valid — see readScd41()
 float scd41TempF = 0, scd41Humidity = 0, scd41Co2 = 0;
-// Same real bug as rs485_node.ino's local-SCD41 path (2026-10-18): a
+// Same real bug as rs485_node/src/modules/ClimateSensors.h's local-SCD41 path (2026-10-18): a
 // getDataReadyStatus() that quietly stops returning true — chip going
 // bad, not necessarily a clean comms failure — is indistinguishable from
 // "just not ready yet" through this API, and readScd41() below used to
@@ -293,9 +295,8 @@ const unsigned long SCD41_READ_TIMEOUT_MS = 30000;
 const unsigned long IDLE_TIMEOUT_MS = 20000; // no interaction -> back to IDLE (screen off)
 const unsigned long MENU_TIMEOUT_MS = 8000;  // no interaction on the menu -> back to IDLE
 
-const float TARGET_MIN_F = 60, TARGET_MAX_F = 75; // matches thermostat.js's safety range
+const float TARGET_MIN_F = 60, TARGET_MAX_F = 75; // matches thermostat.js's TARGET_MIN_F/TARGET_MAX_F — the wider 55-85 safety range is decided server-side, the dial just shows SAFETY
 const float TARGET_STEP_F = 1.0; // was 0.5 — the displayed number rounds to whole degrees ("%.0f"), so a half-degree step made the arc visibly move twice per one visible number change
-const int VOLUME_STEP = 2;
 
 // ── Colors — mirrors web/src/styles/tokens.js so the dial's screens read
 // as the same product as the website, not a separate one ────────────────
@@ -317,8 +318,7 @@ const int VOLUME_STEP = 2;
 #define COLOR_SUCCESS   lv_color_hex(0x10B981)
 #define COLOR_TRACK     lv_color_hex(0xE6DCC8) // arc's unfilled background track, warmed to match the beige theme
 
-const uint8_t MODE_THERMOSTAT = 0;
-const uint8_t MODE_SOUND = 1;
+const uint8_t MODE_THERMOSTAT = 0; // MODE_SOUND (1) is still valid on the wire, but nothing here sends it anymore — see buildReply()
 
 // ── Display/touch/expander global objects — declared here (not down by
 // LVGL_DISPLAY_INIT()/LVGL_TOUCH_INIT()) so every function below,
@@ -393,10 +393,9 @@ lv_obj_t* screenIdle;
 lv_obj_t* screenClock;
 lv_obj_t* screenMenu;
 lv_obj_t* screenThermostat;
-lv_obj_t* screenSound;
 lv_obj_t* screenStatus;
 
-// Thermostat/Sound widgets — created ONCE (guarded by these starting
+// Thermostat widgets — created ONCE (guarded by these starting
 // nullptr) and updated in place on every subsequent redraw, unlike every
 // other screen's lv_obj_clean()+recreate-from-scratch pattern. Needed
 // specifically because these two now carry a draggable arc: destroying
@@ -412,13 +411,6 @@ lv_obj_t* thermostatHumidityLabel;
 lv_obj_t* thermostatCo2Label;
 lv_obj_t* thermostatModeBadge;
 lv_obj_t* thermostatBadgeDot;
-
-lv_obj_t* soundArc;
-lv_obj_t* soundVolLabel;
-lv_obj_t* soundCaptionLabel; // static "Spotify Volume" — see showSoundScreen()
-lv_obj_t* soundEnabledBtn; // the pill-shaped container (background color reflects on/off)
-lv_obj_t* soundEnabledLabel; // the text inside it — soundEnabledBtn stopped being a label itself once it became a real button
-lv_obj_t* soundBadgeDot;
 
 // ── Local live state — updated from I2C pushes, and by the encoder
 // between pushes; the I2C reply always reports these absolute values ──
@@ -437,7 +429,7 @@ struct DialState {
   uint8_t hour = 0, minute = 0;
   uint8_t volumePercent = 0;
   uint8_t activeSource = 0;    // 0=off,1=spotify,2=override1,3=override2 — hardware-detected, read-only here
-  bool spotifyEnabled = false; // this dial's own optimistic copy — see onTap()'s SCREEN_SOUND case
+  bool spotifyEnabled = false; // this dial's own optimistic copy — see toggleSpotifyZoneLocked()
   uint8_t faultCount = 0;
   uint8_t maintenanceDueCount = 0;
   // ── Clock/weather screen — see rs485.js's POLL_DIAL header for the exact
@@ -507,14 +499,15 @@ unsigned long lastLocalEditAtMs = 0;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ── Screen state machine ────────────────────────────────────────────────
-enum Screen { SCREEN_IDLE, SCREEN_CLOCK, SCREEN_MENU, SCREEN_THERMOSTAT, SCREEN_SOUND, SCREEN_STATUS };
+enum Screen { SCREEN_IDLE, SCREEN_CLOCK, SCREEN_MENU, SCREEN_THERMOSTAT, SCREEN_STATUS };
 Screen currentScreen = SCREEN_IDLE;
-const int MENU_ITEM_CAPACITY = 4; // Home, Sound, Thermostat, Status — array size, NOT how many are currently shown
+const int MENU_ITEM_CAPACITY = 4; // Home, Spotify Zone, Thermostat, Status — array size, NOT how many are currently shown
+const int MENU_SPOTIFY_INDEX = 1; // toggles in place instead of opening a screen — see toggleSpotifyZoneLocked()
 int menuSelection = 0;         // cycled by rotating on SCREEN_MENU
 unsigned long lastInteractionAt = 0;
 
 // Status only ever shows up in the menu while there's something worth
-// looking at — under normal conditions the menu is just Sound/Thermostat.
+// looking at — under normal conditions the menu is just Home/Spotify Zone/Thermostat.
 // Every place that used to treat the menu as a fixed 3 items (rotation
 // wraparound, index-to-screen mapping, rendering) now calls this instead —
 // see processEncoder(), onTap(), menuItemTapEventCb(), showMenuScreen().
@@ -528,11 +521,21 @@ int menuItemCount() {
 // onTap()'s SCREEN_MENU branch) — the last index (Status) is only ever
 // reachable while statusItemVisible() is true, since menuSelection is
 // clamped to menuItemCount()-1 everywhere it's set (see showMenuScreen()).
+// Never called for MENU_SPOTIFY_INDEX — both callers branch on it first.
 Screen screenForMenuIndex(int index) {
   if (index == 0) return SCREEN_CLOCK;      // Home
-  if (index == 1) return SCREEN_SOUND;
   if (index == 2) return SCREEN_THERMOSTAT;
   return SCREEN_STATUS;
+}
+
+// The menu's Spotify Zone item. There's no Spotify screen anymore — this
+// flips the zone's Spotify gate optimistically, the menu label follows
+// ("Spotify Zone On"/"Off"), and the server applies it off tapEvent 3 (see
+// applyPush() for how that tap gets acked). Caller must hold stateMux.
+void toggleSpotifyZoneLocked() {
+  state.spotifyEnabled = !state.spotifyEnabled;
+  pendingTapEvent = 3; // toggleSpotifyEnabled
+  lastLocalEditAtMs = millis();
 }
 
 // ── Dial bridge: push in, reply out (this board now MASTERS this link —
@@ -631,11 +634,13 @@ void applyPush(const uint8_t* p, uint8_t len) {
 
 // Builds the reply from current state — called right after applyPush()
 // inside the same I2C callback, so it's always ready by the time the
-// RP2040 follows up with its read (see rs485_node.ino's bridgeDialPoll(),
+// RP2040 follows up with its read (see rs485_node/src/modules/DialBridge.h's bridgeDialPoll(),
 // which writes then immediately requests).
 uint8_t replyBuffer[DIAL_I2C_REPLY_LEN];
 void buildReply() {
-  replyBuffer[0] = (currentScreen == SCREEN_SOUND) ? MODE_SOUND : MODE_THERMOSTAT;
+  // Always thermostat — the Music Volume screen was the only MODE_SOUND
+  // source. The Spotify toggle (tapEvent 3) is acted on regardless of mode.
+  replyBuffer[0] = MODE_THERMOSTAT;
   memcpy(replyBuffer + 1, &state.targetF, 4);
   replyBuffer[5] = pendingChange ? 1 : 0;
   replyBuffer[6] = pendingTapEvent;
@@ -646,7 +651,7 @@ void buildReply() {
   // actually had a real chance to see them.
 
   // SCD41-on-the-dial-cable relay — see this file's header and
-  // rs485_node.ino's. Whatever readScd41() last actually measured, not
+  // rs485_node/src/modules/DialBridge.h's. Whatever readScd41() last actually measured, not
   // necessarily fresh THIS exact call — same "serve latest known value"
   // tolerance every I2C exchange in this whole system already uses.
   replyBuffer[8] = scd41ValueOk ? 0x01 : 0x00;
@@ -742,7 +747,7 @@ void pollRp2040() {
   }
   // The other i2c1-only bit — the Pi's CMD_CHECK_OTA arrived at the paired
   // RP2040 since this board last asked (see rs485.js's header and
-  // rs485_node.ino's onDialI2CRequest()). Just a flag here, not an
+  // rs485_node/src/modules/DialBridge.h's onDialI2CRequest()). Just a flag here, not an
   // immediate checkForOTA() call — that function is blocking (WiFi
   // connect + HTTP) and belongs at its usual single call site in loop(),
   // not invoked ad-hoc from inside the fast ~20ms i2c1 poll. No mutex
@@ -828,13 +833,6 @@ void processEncoder() {
       lastLocalEditAtMs = millis();
       break;
     }
-    case SCREEN_SOUND: {
-      int next = state.volumePercent + delta * VOLUME_STEP;
-      state.volumePercent = constrain(next, 0, 100);
-      pendingChange = true;
-      lastLocalEditAtMs = millis();
-      break;
-    }
     default: break; // STATUS screen is read-only, rotating there does nothing
   }
   portEXIT_CRITICAL(&stateMux);
@@ -842,7 +840,6 @@ void processEncoder() {
   switch (currentScreen) {
     case SCREEN_MENU:        showMenuScreen();        break;
     case SCREEN_THERMOSTAT:  showThermostatScreen();  break;
-    case SCREEN_SOUND:       showSoundScreen();       break;
     default: break;
   }
 }
@@ -851,9 +848,8 @@ void processEncoder() {
 // Handles the physical knob PRESS everywhere, and touch on screens with no
 // competing interactive widget (IDLE/CLOCK — see touchpadReadCb()'s
 // gating; STATUS now has its own Mark Done button when maintenance is due,
-// see below). Sound/Thermostat carry a real draggable LVGL arc plus their
-// own toggle button (thermostatArcEventCb, soundArcEventCb,
-// soundEnabledBtnEventCb below), and Menu items are individually tappable
+// see below). Thermostat carries a real draggable LVGL arc
+// (thermostatArcEventCb below), and Menu items are individually tappable
 // now (menuItemTapEventCb) — this function deliberately no longer
 // special-cases any of their content for TOUCH. The knob press still goes
 // through this function unconditionally everywhere, including those
@@ -878,9 +874,13 @@ void onTap() {
     // tapping, per explicit ask.
     currentScreen = SCREEN_THERMOSTAT;
   } else if (currentScreen == SCREEN_MENU) {
-    pendingTapEvent = 2; // menuSelect
-    currentScreen = screenForMenuIndex(menuSelection);
-  } else if (currentScreen == SCREEN_SOUND || currentScreen == SCREEN_THERMOSTAT || currentScreen == SCREEN_STATUS) {
+    if (menuSelection == MENU_SPOTIFY_INDEX) {
+      toggleSpotifyZoneLocked(); // stays on the menu, redrawn below with the new wording
+    } else {
+      pendingTapEvent = 2; // menuSelect
+      currentScreen = screenForMenuIndex(menuSelection);
+    }
+  } else if (currentScreen == SCREEN_THERMOSTAT || currentScreen == SCREEN_STATUS) {
     pendingTapEvent = 4; // returnToMenu
     currentScreen = SCREEN_MENU;
   }
@@ -889,7 +889,6 @@ void onTap() {
   switch (currentScreen) {
     case SCREEN_CLOCK:       showClockScreen();       break;
     case SCREEN_MENU:        showMenuScreen();        break;
-    case SCREEN_SOUND:       showSoundScreen();       break;
     case SCREEN_THERMOSTAT:  showThermostatScreen();  break;
     case SCREEN_STATUS:      showStatusScreen();      break;
     default: break;
@@ -907,13 +906,19 @@ void menuItemTapEventCb(lv_event_t* e) {
   lastInteractionAt = millis();
   portENTER_CRITICAL(&stateMux);
   menuSelection = index;
-  pendingTapEvent = 2; // menuSelect
-  currentScreen = screenForMenuIndex(index);
+  if (index == MENU_SPOTIFY_INDEX) {
+    toggleSpotifyZoneLocked();
+  } else {
+    pendingTapEvent = 2; // menuSelect
+    currentScreen = screenForMenuIndex(index);
+  }
   portEXIT_CRITICAL(&stateMux);
 
   switch (currentScreen) {
+    // Still on the menu after a Spotify toggle — redrawn from loop(), not
+    // here: showMenuScreen() deletes the pill whose click is being handled.
+    case SCREEN_MENU:       needsRedraw = true;     break;
     case SCREEN_CLOCK:      showClockScreen();      break; // Home
-    case SCREEN_SOUND:      showSoundScreen();      break;
     case SCREEN_THERMOSTAT: showThermostatScreen(); break;
     case SCREEN_STATUS:     showStatusScreen();     break;
     default: break;
@@ -939,44 +944,9 @@ void thermostatArcEventCb(lv_event_t* e) {
   lv_label_set_text(thermostatTargetLabel, targetStr);
 }
 
-void soundArcEventCb(lv_event_t* e) {
-  lv_obj_t* arc = (lv_obj_t*)lv_event_get_target(e);
-  int newVolume = (int)lv_arc_get_value(arc);
-  portENTER_CRITICAL(&stateMux);
-  state.volumePercent = constrain(newVolume, 0, 100);
-  pendingChange = true;
-  lastLocalEditAtMs = millis();
-  portEXIT_CRITICAL(&stateMux);
-  lastInteractionAt = millis();
-
-  char volStr[8];
-  snprintf(volStr, sizeof(volStr), "%d%%", state.volumePercent);
-  lv_label_set_text(soundVolLabel, volStr);
-}
-
-// The Spotify enable gate's own dedicated tap target — see this file's
-// header on why this is strictly that, never the override inputs. Moved
-// off the whole-screen tap gesture (see onTap()'s header comment) onto
-// this specific button so there's no more overlap with "how do I leave
-// this screen."
-void soundEnabledBtnEventCb(lv_event_t* e) {
-  lastInteractionAt = millis();
-  portENTER_CRITICAL(&stateMux);
-  state.spotifyEnabled = !state.spotifyEnabled;
-  pendingTapEvent = 3; // toggleSpotifyEnabled
-  lastLocalEditAtMs = millis();
-  portEXIT_CRITICAL(&stateMux);
-
-  char enabledStr[16];
-  snprintf(enabledStr, sizeof(enabledStr), "Zone %s", state.spotifyEnabled ? "On" : "Off");
-  lv_label_set_text(soundEnabledLabel, enabledStr);
-  lv_obj_set_style_text_color(soundEnabledLabel, state.spotifyEnabled ? lv_color_white() : COLOR_TEXT, 0);
-  lv_obj_set_style_bg_color(soundEnabledBtn, state.spotifyEnabled ? COLOR_SPOTIFY : COLOR_TRACK, 0);
-}
-
 // Persistent-widget variant of drawStatusBadge() below — that one assumes
 // a fresh lv_obj_clean() happened this call (fine for Clock, which still
-// fully recreates every redraw); Thermostat/Sound create their widgets
+// fully recreates every redraw); Thermostat creates its widgets
 // once, so a badge dot needs to be created once too and just shown/hidden
 // in place, or it would silently accumulate a new dot every single redraw.
 void updateStatusBadge(lv_obj_t** dotHandle, lv_obj_t* parent) {
@@ -1041,7 +1011,6 @@ void refreshActiveScreen() {
   switch (currentScreen) {
     case SCREEN_CLOCK:       showClockScreen();       break;
     case SCREEN_THERMOSTAT:  showThermostatScreen();  break;
-    case SCREEN_SOUND:       showSoundScreen();       break;
     case SCREEN_STATUS:      showStatusScreen();      break;
     // Menu item count/labels depend on faultCount/maintenanceDueCount (see
     // menuItemCount()) — redrawn here too so Status appearing/disappearing
@@ -1091,9 +1060,9 @@ void showIdleScreen() {
 // Simple flat glyphs built entirely from basic shapes (circles/rounded
 // rects) — no image assets or custom fonts needed, matching this dial's
 // existing "pure programmatic LVGL widgets" build (same approach as every
-// other screen here). category is astro.js's own small icon enum (0-7 —
+// other screen here). category is astro.js's own small icon enum (0-9 —
 // see rs485.js's POLL_DIAL header for the full list); this is the ONE
-// place that needs to know how to actually DRAW each of those 8 values.
+// place that needs to know how to actually DRAW each of those 10 values.
 // Draws into a size x size invisible box aligned relative to `parent`'s
 // center — layout untested against the real panel yet, tune spacing
 // during bring-up like every other pixel value in this file.
@@ -1107,22 +1076,26 @@ lv_obj_t* drawWeatherIcon(lv_obj_t* parent, uint8_t category, int size, int xOfs
   lv_obj_align(box, LV_ALIGN_CENTER, xOfs, yOfs);
 
   lv_color_t sunColor = lv_color_hex(0xF2B84B);
-  lv_color_t lightCloud = lv_color_hex(0xD9D0BE);  // category 1 (partly cloudy) — closer to the sun, kept lighter
+  lv_color_t moonColor = lv_color_hex(0xB4B1AC);
+  lv_color_t lightCloud = lv_color_hex(0xD9D0BE);  // partly cloudy, day or night — closer to the sun/moon, kept lighter
   lv_color_t darkCloud  = lv_color_hex(0xA69C89);  // every other cloud-bearing category — overcast/precip/storm
+  // astro.js decides night from the real sunset; there's never a sun after
+  // dark — the two night categories swap it for a plain gray moon.
   bool hasSun = (category == 0 || category == 1);
-  bool hasCloud = (category != 0);
-  lv_color_t cloudColor = (category == 1) ? lightCloud : darkCloud;
+  bool hasMoon = (category == 8 || category == 9);
+  bool hasCloud = (category != 0 && category != 8);
+  lv_color_t cloudColor = (category == 1 || category == 9) ? lightCloud : darkCloud;
 
-  if (hasSun) {
-    int sunSize = hasCloud ? (int)(size * 0.42f) : (int)(size * 0.62f);
-    lv_obj_t* sun = lv_obj_create(box);
-    lv_obj_set_size(sun, sunSize, sunSize);
-    lv_obj_set_style_radius(sun, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(sun, sunColor, 0);
-    lv_obj_set_style_border_width(sun, 0, 0);
-    lv_obj_clear_flag(sun, LV_OBJ_FLAG_SCROLLABLE);
-    int sunOfs = hasCloud ? (int)(size * -0.18f) : 0;
-    lv_obj_align(sun, LV_ALIGN_CENTER, sunOfs, sunOfs);
+  if (hasSun || hasMoon) { // same disc either way — big alone, smaller and up-left behind a cloud
+    int discSize = hasCloud ? (int)(size * 0.42f) : (int)(size * 0.62f);
+    lv_obj_t* disc = lv_obj_create(box);
+    lv_obj_set_size(disc, discSize, discSize);
+    lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(disc, hasMoon ? moonColor : sunColor, 0);
+    lv_obj_set_style_border_width(disc, 0, 0);
+    lv_obj_clear_flag(disc, LV_OBJ_FLAG_SCROLLABLE);
+    int discOfs = hasCloud ? (int)(size * -0.18f) : 0;
+    lv_obj_align(disc, LV_ALIGN_CENTER, discOfs, discOfs);
   }
 
   if (hasCloud) {
@@ -1176,7 +1149,7 @@ lv_obj_t* drawWeatherIcon(lv_obj_t* parent, uint8_t category, int size, int xOfs
       lv_obj_set_style_bg_color(drop, COLOR_ACCENT, 0);
       lv_obj_set_style_border_width(drop, 0, 0);
       lv_obj_clear_flag(drop, LV_OBJ_FLAG_SCROLLABLE);
-      int spread = (int)(size * 0.28f);
+      int spread = (int)(size * 0.14f); // was 0.28 — drops read as one shower, not three separate streaks
       int x = (count == 3) ? (i - 1) * spread : (i == 0 ? -1 : 1) * (int)(spread * 0.6f);
       lv_obj_align(drop, LV_ALIGN_CENTER, x, (int)(size * 0.36f));
     }
@@ -1331,14 +1304,12 @@ void showMenuScreen() {
   int count = menuItemCount();
   if (menuSelection >= count) menuSelection = count - 1; // Status can vanish out from under an existing selection
 
-  // "Music Volume", not "Sound" — this screen only ever adjusts the
-  // Spotify/shared-input's own volume (see soundArcEventCb()/DialState's
-  // volumePercent); a TV plugged into this room's override1 input always
-  // plays at its own native level, controlled by the TV's own remote, and
-  // this dial has no say in that — see zone_audio_node.ino's header. The
-  // old "Sound" label implied this screen was a general room-audio
-  // control, which it never was.
-  const char* labels[MENU_ITEM_CAPACITY] = { "Home", "Music Volume", "Thermostat", "Status" };
+  // MENU_SPOTIFY_INDEX is a toggle, not a screen — its wording IS its
+  // state (see toggleSpotifyZoneLocked()). There's no volume control on
+  // the dial anymore; the web app's Music Volume page still has one.
+  const char* labels[MENU_ITEM_CAPACITY] = {
+    "Home", state.spotifyEnabled ? "Spotify Zone On" : "Spotify Zone Off", "Thermostat", "Status",
+  };
   const int ySpacing = 70;
   for (int i = 0; i < count; i++) {
     bool selected = (i == menuSelection);
@@ -1354,7 +1325,7 @@ void showMenuScreen() {
     // screen, via menuItemTapEventCb — a much bigger, more forgiving hit
     // area than the label text alone would be.
     lv_obj_t* pill = lv_obj_create(screenMenu);
-    lv_obj_set_size(pill, 260, 56);
+    lv_obj_set_size(pill, 320, 56); // was 260 — "Spotify Zone Off" at font 28 needs the room; still inside the round face at the outermost row (±105px)
     lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(pill, COLOR_ACCENT, 0);
     lv_obj_set_style_bg_opa(pill, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
@@ -1366,7 +1337,8 @@ void showMenuScreen() {
     lv_obj_t* item = lv_label_create(screenMenu);
     lv_label_set_text(item, labels[i]);
     lv_obj_set_style_text_font(item, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(item, selected ? lv_color_white() : COLOR_MUTED, 0);
+    bool spotifyOn = (i == MENU_SPOTIFY_INDEX && state.spotifyEnabled);
+    lv_obj_set_style_text_color(item, selected ? lv_color_white() : spotifyOn ? COLOR_SPOTIFY : COLOR_MUTED, 0);
     lv_obj_align(item, LV_ALIGN_CENTER, 0, yOffset);
     lv_obj_clear_flag(item, LV_OBJ_FLAG_CLICKABLE); // the pill behind it is the real tap target — this just avoids the label swallowing/duplicating the pill's own click
     // "Status" only ever appears in this loop while it's actually got
@@ -1514,114 +1486,20 @@ void showThermostatScreen() {
   lv_scr_load(screenThermostat);
 }
 
-// Draggable — see soundArcEventCb and this file's header comment on the
-// create-once/update-in-place pattern.
-void showSoundScreen() {
-  bool firstTime = (soundArc == nullptr);
-  if (firstTime) {
-    lv_obj_set_style_bg_color(screenSound, COLOR_BG, 0);
-
-    // 400px, matching Thermostat — was 260px, a small gauge lost in dead
-    // space.
-    soundArc = lv_arc_create(screenSound);
-    lv_obj_set_size(soundArc, 400, 400);
-    lv_arc_set_range(soundArc, 0, 100);
-    lv_obj_set_style_arc_width(soundArc, 26, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(soundArc, COLOR_TRACK, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(soundArc, 26, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(soundArc, true, LV_PART_INDICATOR);
-    // Always Spotify green — this screen only ever adjusts Spotify's own
-    // volume (see this file's header on why it's labeled "Music Volume,"
-    // not a general room control), so it should look like a Spotify
-    // control, not borrow the app's generic blue accent. Knob set
-    // explicitly too — it defaults to the LVGL theme's own accent
-    // otherwise.
-    lv_obj_set_style_arc_color(soundArc, COLOR_SPOTIFY, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(soundArc, COLOR_SPOTIFY, LV_PART_KNOB);
-    lv_obj_align(soundArc, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_add_event_cb(soundArc, soundArcEventCb, LV_EVENT_VALUE_CHANGED, NULL);
-
-    lv_obj_t* backdrop = lv_obj_create(screenSound);
-    lv_obj_set_size(backdrop, 300, 300);
-    lv_obj_set_style_radius(backdrop, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(backdrop, COLOR_CARD, 0);
-    lv_obj_set_style_border_width(backdrop, 0, 0);
-    lv_obj_clear_flag(backdrop, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(backdrop, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(backdrop, LV_ALIGN_CENTER, 0, 0);
-
-    soundVolLabel = lv_label_create(screenSound);
-    lv_obj_set_style_text_font(soundVolLabel, &lv_font_montserrat_48, 0);
-    lv_obj_align(soundVolLabel, LV_ALIGN_CENTER, 0, -15);
-
-    // Static — this screen only ever controls Spotify, so there's nothing
-    // to indicate here (no per-poll "what's actually audible right now"
-    // source name — that lived here before but just confused people into
-    // thinking this screen had some say over the TV/override inputs,
-    // which it never does; see this file's header). Set once here, never
-    // touched again in the redraw path below.
-    soundCaptionLabel = lv_label_create(screenSound);
-    lv_obj_set_style_text_font(soundCaptionLabel, &lv_font_montserrat_14, 0);
-    lv_obj_align(soundCaptionLabel, LV_ALIGN_CENTER, 0, 40);
-    lv_label_set_text(soundCaptionLabel, "Spotify Volume");
-    lv_obj_set_style_text_color(soundCaptionLabel, COLOR_MUTED, 0);
-
-    // Real pill-shaped button, not bare clickable text — both for a larger
-    // actual tap target (padding is part of the hit area, not just the
-    // glyph bounds) and so it visually reads as a control.
-    // Explicit fixed size — a plain lv_obj_create() does NOT auto-size to
-    // its child label by default, so this was previously left at LVGL's
-    // default object size regardless of the padding set on it. Combined
-    // with LV_RADIUS_CIRCLE that rounded it into an actual circle (radius
-    // = min(w,h)/2) that clipped "Spotify: Off" instead of a pill —
-    // exactly the reported bug. 260x64 comfortably fits the longer of the
-    // two possible strings at font 28 with real margin.
-    soundEnabledBtn = lv_obj_create(screenSound);
-    lv_obj_set_size(soundEnabledBtn, 260, 64);
-    lv_obj_set_style_radius(soundEnabledBtn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(soundEnabledBtn, 0, 0);
-    lv_obj_clear_flag(soundEnabledBtn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(soundEnabledBtn, LV_ALIGN_BOTTOM_MID, 0, -24);
-    lv_obj_add_event_cb(soundEnabledBtn, soundEnabledBtnEventCb, LV_EVENT_CLICKED, NULL);
-    soundEnabledLabel = lv_label_create(soundEnabledBtn);
-    lv_obj_set_style_text_font(soundEnabledLabel, &lv_font_montserrat_28, 0);
-    lv_obj_center(soundEnabledLabel);
-
-    // No on-screen back button here either — see the Thermostat screen's
-    // comment (same reasoning).
-  }
-
-  lv_arc_set_value(soundArc, state.volumePercent);
-
-  char volStr[8];
-  snprintf(volStr, sizeof(volStr), "%d%%", state.volumePercent);
-  lv_label_set_text(soundVolLabel, volStr);
-  lv_obj_set_style_text_color(soundVolLabel, COLOR_TEXT, 0);
-
-  char enabledStr[16];
-  snprintf(enabledStr, sizeof(enabledStr), "Zone %s", state.spotifyEnabled ? "On" : "Off");
-  lv_label_set_text(soundEnabledLabel, enabledStr);
-  lv_obj_set_style_text_color(soundEnabledLabel, state.spotifyEnabled ? lv_color_white() : COLOR_TEXT, 0);
-  lv_obj_set_style_bg_color(soundEnabledBtn, state.spotifyEnabled ? COLOR_SPOTIFY : COLOR_TRACK, 0);
-
-  updateStatusBadge(&soundBadgeDot, screenSound);
-  lv_scr_load(screenSound);
-}
-
 // The Status screen's one real action — faults clear on their own (see
 // this file's header/faults.js), but maintenance needs an explicit "I did
 // it," and this is that button. Optimistically zeroes the local count so
 // the screen (and the menu, once you back out) update instantly instead of
 // waiting for the next push; the next real POLL_DIAL push still carries
 // the authoritative count, same "optimistic, server confirms" pattern as
-// the Spotify toggle (soundEnabledBtnEventCb).
+// the Spotify toggle (toggleSpotifyZoneLocked()).
 void maintenanceDoneBtnEventCb(lv_event_t* e) {
   lastInteractionAt = millis();
   portENTER_CRITICAL(&stateMux);
   pendingTapEvent = 5; // markMaintenanceDone
   state.maintenanceDueCount = 0;
   // Real bug fixed (2026-09-29): every sibling handler (thermostatArcEventCb,
-  // soundArcEventCb, soundEnabledBtnEventCb) sets this; this one never did.
+  // toggleSpotifyZoneLocked()) sets this; this one never did.
   // Without it, applyPush()'s grace-window check saw a stale (or zero)
   // lastLocalEditAtMs and treated the edit as already-expired on the very
   // NEXT i2c1 exchange (~20ms later) — clearing pendingTapEvent back to 0
@@ -1767,8 +1645,8 @@ void touchpadReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
   } else {
     data->state = LV_INDEV_STATE_REL;
     // Only fires onTap() (this file's own global raw-touch dispatcher) on
-    // screens with no competing interactive LVGL widget. Sound/Thermostat
-    // have a real draggable arc plus their own toggle button; Menu items
+    // screens with no competing interactive LVGL widget. Thermostat
+    // has a real draggable arc; Menu items
     // are now individually tappable too (menuItemTapEventCb); Status grows
     // its own Mark Done button whenever maintenance is actually due — see
     // showStatusScreen() — calling onTap() on top of any of these would
@@ -1779,7 +1657,7 @@ void touchpadReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
     // Status have no competing widget, so the plain global tap (wake,
     // tap-to-enter-menu on Clock, tap-anywhere-to-go-back on Status) still
     // applies there.
-    bool hasOwnWidgets = currentScreen == SCREEN_SOUND || currentScreen == SCREEN_THERMOSTAT ||
+    bool hasOwnWidgets = currentScreen == SCREEN_THERMOSTAT ||
       currentScreen == SCREEN_MENU || (currentScreen == SCREEN_STATUS && state.maintenanceDueCount > 0);
     if (touchPressed && !hasOwnWidgets) onTap();
     touchPressed = false;
@@ -2141,7 +2019,6 @@ void setup() {
   screenClock      = lv_obj_create(NULL);
   screenMenu       = lv_obj_create(NULL);
   screenThermostat = lv_obj_create(NULL);
-  screenSound      = lv_obj_create(NULL);
   screenStatus     = lv_obj_create(NULL);
   showIdleScreen();
   Serial.println("[Dial] screens created, idle shown");

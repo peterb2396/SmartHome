@@ -28,7 +28,7 @@ function defaultState() {
     mode: "auto", activeSource: "gas", activeSystem: "air-handler", lastDecision: null,
     rates: { gasPricePerTherm: 1.5, elecPricePerKwh: 0.15, gasAfue: 0.85 },
     available: { gas: true, electric: true, air: true },
-    safetyRange: { min: 60, max: 75 },
+    safetyRange: { min: 55, max: 85 },
     crossover: null,
     costComparison: null,
     zones: ZONE_DEFAULTS.map(({ id, label }) => ({

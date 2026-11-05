@@ -11,10 +11,13 @@
  * Images are plain files under FIRMWARE_DIR, uploaded as base64 in a JSON
  * body (reusing the app's existing bodyParser.json({limit:'50mb'})
  * middleware rather than adding a raw-upload dependency for what's at
- * most a few hundred KB file) and named by whoever uploads them — no
- * per-node-type validation happens here; picking the wrong file for a
- * node's hardware is on the person doing the flashing, same as picking
- * the wrong .ino to compile today.
+ * most a few hundred KB file) and named by whoever uploads them. Every
+ * RP2040 board runs rs485_node built for one src/nodes/ file, and each
+ * image says which (see imageRole()) — startFlash() refuses to push an
+ * image onto a board that announced a different node, since that would
+ * quietly turn, say, the office board into the kitchen board. Images built
+ * before node ids existed carry no marker, and boards that haven't
+ * announced one yet have no role on record; neither is checked.
  *
  * The dial (ESP32-S3, dial_node.ino) is the one exception to "server
  * pushes over RS485" — it has no RS485/I2C path back here at all (it's a
@@ -33,6 +36,14 @@ const FIRMWARE_DIR = path.join(__dirname, '..', 'firmware');
 if (!fs.existsSync(FIRMWARE_DIR)) fs.mkdirSync(FIRMWARE_DIR, { recursive: true });
 
 const FILENAME_RE = /^[\w.-]+\.bin$/; // no path separators — this is the only thing standing between a filename and path.join()
+
+// The "SMARTHOME_NODE_ROLE=<node>" marker rs485_node's NODE_IDENTITY (src/core/Core.h) embeds as a plain string in every image.
+const IMAGE_ROLE_RE = /SMARTHOME_NODE_ROLE=([a-z_]+)/;
+
+// The node an image was built for, or null for a pre-node-id image.
+function imageRole(buffer) {
+  return buffer.toString('latin1').match(IMAGE_ROLE_RE)?.[1] ?? null;
+}
 
 // uniqueId -> { status: 'flashing'|'success'|'failed', sent, total, filename, startedAt, finishedAt, error }
 const flashStatus = new Map();
@@ -117,6 +128,10 @@ function startFlash(uniqueId, filename) {
   if (existing && existing.status === 'flashing') throw new Error('A flash is already in progress for this node');
 
   const buffer = fs.readFileSync(filePath);
+  const builtFor = imageRole(buffer);
+  if (builtFor && node.role && builtFor !== node.role) {
+    throw new Error(`${filename} is the ${builtFor} build, but ${node.name} is the ${node.role} board — rebuild with src/nodes/${node.role}.h selected in rs485_node.ino`);
+  }
   flashStatus.set(uniqueId, {
     status: 'flashing', sent: 0, total: buffer.length, filename,
     startedAt: new Date().toISOString(), finishedAt: null, error: null,

@@ -58,9 +58,10 @@ function isAfterSunset() {
  *   (default 1). The dial's outdoor-conditions cache needs 2 — a +9h
  *   forecast point requested late in the evening can fall after midnight,
  *   into the next calendar day's rows.
- * @returns {Promise<{times:string[], temps:number[], codes:number[], precipProbs:number[]}>}
+ * @returns {Promise<{times:string[], temps:number[], codes:number[], precipProbs:number[], isDay:number[]}>}
  *   codes are Open-Meteo's WMO weather codes (see weatherCategory() below
- *   for how those get simplified for the dial); precipProbs are 0-100%.
+ *   for how those get simplified for the dial); precipProbs are 0-100%;
+ *   isDay is 1 between that hour's actual sunrise and sunset, else 0.
  */
 async function getHourlyForecast(date, days = 1) {
   const y = date.getFullYear();
@@ -74,7 +75,7 @@ async function getHourlyForecast(date, days = 1) {
   const url =
     `https://api.open-meteo.com/v1/forecast` +
     `?latitude=${LAT}&longitude=${LNG}` +
-    `&hourly=temperature_2m,weathercode,precipitation_probability&temperature_unit=fahrenheit` +
+    `&hourly=temperature_2m,weathercode,precipitation_probability,is_day&temperature_unit=fahrenheit` +
     `&timezone=${encodeURIComponent(TZ)}` +
     `&start_date=${y}-${m}-${d}&end_date=${ey}-${em}-${ed}`;
 
@@ -85,20 +86,24 @@ async function getHourlyForecast(date, days = 1) {
     temps: data?.hourly?.temperature_2m || [],
     codes: data?.hourly?.weathercode || [],
     precipProbs: data?.hourly?.precipitation_probability || [],
+    isDay: data?.hourly?.is_day || [],
   };
 }
 
 // Simplifies Open-Meteo's ~30-value WMO weather code table down to the
 // small set of icon categories dial_node.ino actually knows how to draw
 // (0=clear, 1=partlyCloudy, 2=cloudy, 3=fog, 4=drizzle, 5=rain, 6=snow,
-// 7=thunderstorm) — done here, once, server-side, so the embedded dial
+// 7=thunderstorm, 8=clearNight, 9=partlyCloudyNight — 0/1 after dark,
+// drawn with a moon instead of the sun; isDay is Open-Meteo's own per-hour
+// flag, so "night" follows the real sunset, not a fixed clock hour, and a
+// missing flag reads as day) — done here, once, server-side, so the dial
 // only ever carries this one small enum over the wire and never needs its
 // own copy of the full WMO table. Unrecognized codes fall back to "cloudy"
 // (a safe, unremarkable default) rather than guessing something more
 // specific that might be wrong.
-function weatherCategory(code) {
-  if (code === 0 || code === 1) return 0;  // clear sky / mainly clear
-  if (code === 2) return 1;                // partly cloudy
+function weatherCategory(code, isDay = 1) {
+  if (code === 0 || code === 1) return isDay === 0 ? 8 : 0; // clear sky / mainly clear
+  if (code === 2) return isDay === 0 ? 9 : 1; // partly cloudy
   if (code === 3) return 2;                // overcast
   if (code === 45 || code === 48) return 3; // fog / rime fog
   if ([51, 53, 55, 56, 57].includes(code)) return 4;         // drizzle (incl. freezing)
@@ -146,13 +151,13 @@ async function refreshOutdoorCacheOnce() {
   const now = new Date();
   // 2 days, not 1 — see getHourlyForecast()'s param comment: a +9h point
   // requested in the evening can land after midnight.
-  const { times, temps, codes, precipProbs } = await getHourlyForecast(now, 2);
+  const { times, temps, codes, precipProbs, isDay } = await getHourlyForecast(now, 2);
   const nowIdx = times.indexOf(hourKey(now));
   if (nowIdx === -1) return; // API didn't have this exact hour — leave the last known cache alone rather than clobber it with nothing
 
   const forecast = [3, 6, 9].map(hoursAhead => {
     const idx = times.indexOf(hourKey(new Date(now.getTime() + hoursAhead * 60 * 60 * 1000)));
-    return idx === -1 ? null : { hoursAhead, tempF: temps[idx], weatherCategory: weatherCategory(codes[idx]) };
+    return idx === -1 ? null : { hoursAhead, tempF: temps[idx], weatherCategory: weatherCategory(codes[idx], isDay[idx]) };
   }).filter(Boolean);
 
   let rainHour = null;
@@ -164,7 +169,7 @@ async function refreshOutdoorCacheOnce() {
     }
   }
 
-  cachedOutdoor = { tempF: temps[nowIdx], weatherCategory: weatherCategory(codes[nowIdx]), fetchedAt: Date.now(), rainHour, forecast };
+  cachedOutdoor = { tempF: temps[nowIdx], weatherCategory: weatherCategory(codes[nowIdx], isDay[nowIdx]), fetchedAt: Date.now(), rainHour, forecast };
 }
 
 // Real-world evidence: this reliably failed with 503s every single hour,

@@ -156,6 +156,12 @@ async function listDevices() {
   }
 }
 
+// Devices exposing ANY of `capabilities` — the bare device list, no per-device
+// status fetch like listDevices() above. Used by laundry.js to find the dryer.
+async function listDevicesWithCapability(capabilities) {
+  return withTimeout(client().devices.list({ capability: capabilities, capabilitiesMode: 'or' }), 'Device list by capability');
+}
+
 // ── Device commands ─────────────────────────────────────────────────────────────
 
 async function sendCommands(deviceId, commands) {
@@ -176,4 +182,4 @@ async function getDeviceStatus(deviceId) {
   return withTimeout(client().devices.getStatus(deviceId), `Status for ${deviceId}`);
 }
 
-module.exports = { refreshToken, listDevices, sendCommands, getDeviceStatus };
+module.exports = { refreshToken, listDevices, listDevicesWithCapability, sendCommands, getDeviceStatus };

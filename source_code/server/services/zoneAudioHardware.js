@@ -2,11 +2,11 @@
  * Zone Audio Hardware Driver (direct I2C — no RS485 node)
  * ─────────────────────────────────────────────────────────────────
  * Alternate transport for the exact same "zoneAudio" hardware role
- * server/rs485-nodes/zone_audio_node.ino describes — same CD4066 audio
+ * server/rs485-nodes/rs485_node/role_zone_audio.ino describes — same CD4066 audio
  * selector, LM393 override1 (TV) presence-detect front end, PT2258
  * shared-input volume chip, same 3-tier local priority decision
  * (announcement > override1/TV > Spotify). The only thing that changes is
- * WHERE that decision runs: zone_audio_node.ino runs it on a per-zone
+ * WHERE that decision runs: role_zone_audio.ino runs it on a per-zone
  * RP2040 polled over RS485; this file runs the identical decision on the
  * Pi itself, driving each zone's chips directly over I2C, on the
  * assumption (per direct ask) that all the amp hardware sits physically
@@ -46,7 +46,7 @@
  *                                          TPA3116-style boards' SD/MUTE pin)
  *       bit3 (in)  OVERRIDE1_DETECT     — HIGH = TV signal present (LM393
  *                                          comparator output, see
- *                                          zone_audio_node.ino's header for
+ *                                          role_zone_audio.ino's header for
  *                                          the analog front end — identical
  *                                          hardware, just read over I2C
  *                                          instead of a direct GPIO)
@@ -54,7 +54,7 @@
  *                                          drives an output pin that might
  *                                          be wired to something)
  *   PT2258 6-channel I2C volume chip (fixed address 0x44, same channel-1
- *     command bytes zone_audio_node.ino already uses) — only attenuates
+ *     command bytes role_zone_audio.ino already uses) — only attenuates
  *     the shared input, exactly like the RS485 version; override1 passes
  *     through the CD4066 untouched, at its own native line level.
  *
@@ -65,7 +65,7 @@
  *   PT2258 on every mux channel: 0x44 (fixed, same reasoning)
  * CONFIRM all of this against your actual board's jumpers/datasheet before
  * trusting it — same honesty this codebase applies to every other
- * not-yet-built board (see zone_audio_node.ino's own header).
+ * not-yet-built board (see role_zone_audio.ino's own header).
  */
 
 const sound = require('./sound');
@@ -76,7 +76,7 @@ const TICK_MS = 300; // fast enough that "turn the TV on" feels instant to a per
 // ── Fixed per-channel addresses — see this file's header ────────────────
 const MUX_ADDRS = [0x70, 0x71];
 const PCA9535_ADDR = 0x20;
-const PT2258_ADDR = 0x88 >> 1; // datasheet gives the 8-bit write address 0x88; i2c-bus uses the 7-bit form, matches zone_audio_node.ino's own constant
+const PT2258_ADDR = 0x88 >> 1; // datasheet gives the 8-bit write address 0x88; i2c-bus uses the 7-bit form, matches role_zone_audio.ino's own constant
 
 const PCA_INPUT_PORT0 = 0x00;
 const PCA_OUTPUT_PORT0 = 0x02;
@@ -207,7 +207,7 @@ function applyRouting(hw, source) {
 }
 
 // PT2258: 6dB-step attenuator, 0-100% mapped onto its 0(loudest)-0x1F
-// (muted) attenuation range — same command bytes zone_audio_node.ino
+// (muted) attenuation range — same command bytes role_zone_audio.ino
 // already uses (channel-1 select + attenuation nibbles). TODO (bring-up):
 // confirm against the PT2258 datasheet before trusting this mapping, same
 // caveat that file already carries.
@@ -220,7 +220,7 @@ function applyVolume(hw, volumePercent) {
   } else {
     const attenuationStep = Math.round(((100 - volumePercent) / 100) * 0x1F);
     selectChannel(hw.muxAddr, hw.muxChannel);
-    // Both command bytes in ONE transaction — matches zone_audio_node.ino's
+    // Both command bytes in ONE transaction — matches role_zone_audio.ino's
     // Wire.write()+Wire.write()+Wire.endTransmission() exactly (a single
     // START...STOP carrying 2 payload bytes, no register/pointer byte).
     // i2cWriteSync is the i2c-bus equivalent of that "plain write" shape;
@@ -232,7 +232,7 @@ function applyVolume(hw, volumePercent) {
   lastVolumeByte.set(key, volumePercent); // only cached once the write actually succeeded, same reasoning as applyRouting()
 }
 
-// Same local-priority decision as zone_audio_node.ino's updateActiveSource()
+// Same local-priority decision as role_zone_audio.ino's updateActiveSource()
 // — announcement wins even over the TV, TV wins over Spotify. The one real
 // behavioral difference from the RP2040 version: that one re-decides every
 // loop() iteration (microseconds); this re-decides once per TICK_MS. Still

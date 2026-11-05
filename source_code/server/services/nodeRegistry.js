@@ -41,6 +41,10 @@ async function configureNode(uniqueId, { name, kind, zoneId, soundZoneId, hasDia
   // A brand-new node (coming from "pending") needs a bus address assigned
   // before it can be polled — an existing node being renamed/re-zoned
   // keeps whatever address it already has.
+  // Which board this is and what it carries, from its own ANNOUNCE (see
+  // rs485.js's parseAnnounce()) — read before assignAddress() drops it from
+  // the pending list.
+  const announced = rs485.getPending().find(p => p.uniqueId === uniqueId);
   const busAddress = existing?.busAddress ?? rs485.assignAddress(uniqueId, Object.values(nodes).map(n => n.busAddress).filter(Boolean));
   const node = {
     uniqueId,
@@ -49,8 +53,10 @@ async function configureNode(uniqueId, { name, kind, zoneId, soundZoneId, hasDia
     // no BME680 on these; CO2 is the only real reading a wired-up HVAC
     // zone will ever report), 'monitor' (BME680 + SCD41, basement/attic
     // only — the full sensor set lives there, not on the thermostat
-    // zones), or 'other' (no sensors). `zoneAudio` is a
-    // separate, unrelated node type. `hasDial` is orthogonal to `kind` —
+    // zones), or 'other' (no sensors). `zoneAudio` and `laundry` (the
+    // lint-trap light, rs485_node ROLE_LAUNDRY — registers itself, see
+    // laundry.js's onLaundryAnnounce()) are separate, unrelated node
+    // types. `hasDial` is orthogonal to `kind` —
     // a physical RP2040 board bridges to an attached ESP32 dial over I2C
     // and answers BOTH POLL/REPORT (its own sensors, if any) and
     // POLL_DIAL/DIAL_STATE (the dial) on the SAME bus address, per the
@@ -79,10 +85,25 @@ async function configureNode(uniqueId, { name, kind, zoneId, soundZoneId, hasDia
     // unaffected either way.
     sensorWeight: typeof sensorWeight === 'number' && sensorWeight > 0 ? sensorWeight : (existing?.sensorWeight ?? 1),
     busAddress,
+    // The firmware build (rs485_node/src/nodes/<role>.h) and its modules —
+    // null until a board running node-id firmware has announced once.
+    // firmwareUpdate.js refuses to push another node's build onto it.
+    role: announced?.role ?? existing?.role ?? null,
+    modules: announced?.modules ?? existing?.modules ?? null,
     configuredAt: existing?.configuredAt || new Date().toISOString(),
   };
   await saveSettings({ ...nodes, [uniqueId]: node });
   return node;
+}
+
+// A configured node re-announced (see rs485.js's reclaimAddress()) — record
+// which build it's running now, so the Console and the firmware push check
+// stay truthful after a reflash.
+async function setNodeIdentity(uniqueId, { role, modules }) {
+  const nodes = getSettings();
+  const existing = nodes[uniqueId];
+  if (!existing || (existing.role === role && JSON.stringify(existing.modules) === JSON.stringify(modules))) return;
+  await saveSettings({ ...nodes, [uniqueId]: { ...existing, role, modules } });
 }
 
 async function removeNode(uniqueId) {
@@ -92,4 +113,4 @@ async function removeNode(uniqueId) {
   await saveSettings(next);
 }
 
-module.exports = { getState, configureNode, removeNode };
+module.exports = { getState, configureNode, removeNode, setNodeIdentity };

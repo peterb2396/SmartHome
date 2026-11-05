@@ -32,7 +32,7 @@
  * below. Earlier evidence (git history) pointed at the node's own MCU
  * getting wedged (an RP2040 I2C hang inside sendReport()'s sensor reads),
  * not the bus — the node side has its own hardware watchdog and UART-hang
- * mitigations for that (see rs485_node.ino). Since then, a SEPARATE real
+ * mitigations for that (see rs485_node/src/core/Core.h). Since then, a SEPARATE real
  * incident (a node down for 450+ consecutive misses, fixed only by
  * physically unplugging/replugging the Pi's own USB-to-RS485 adapter —
  * nothing on the node side could explain that fix) pointed at the adapter
@@ -55,15 +55,33 @@
  *   0x03 SET_RELAY         — Payload: [relayIndex 1B][state 1B]. Unused today.
  *   0x04 POLL_DIAL         — dial-kind nodes only (see below), replaces POLL.
  *   0x05 POLL_ZONE_AUDIO   — zoneAudio-kind nodes only (see below), replaces POLL.
+ *   0x0B POLL_LAUNDRY      — laundry-kind nodes only (see below), replaces POLL.
+ *   0x0C DISCOVER          — broadcast. Payload: [slots 1B]. Only sent while
+ *                            this side holds the bus for the whole answer
+ *                            window — see discoverLoop().
  *
  * Node → master:
- *   0x81 ANNOUNCE        — sent on addr 0x00 while unconfigured, every few
- *                          seconds. Payload: [uniqueId 8B][capabilities 1B].
+ *   0x81 ANNOUNCE        — on addr 0x00, from an unconfigured node only,
+ *                          and only in answer to DISCOVER (in a random slot
+ *                          of its window), so it can never land on top of
+ *                          other traffic. Payload: [uniqueId 8B]
+ *                          [capabilities 1B][nodeId 1B][moduleCount 1B]
+ *                          [moduleType 1B × count] — nodeId is which board
+ *                          this is (NODE_ROLES below; every RP2040 board
+ *                          runs rs485-nodes/rs485_node/ built for one
+ *                          src/nodes/ file), the modules are what it carries
+ *                          (MODULE_TYPES). Firmware from before node ids
+ *                          sent just the first 9 bytes, unprompted every 5s.
+ *                          A laundry room board registers itself (see the
+ *                          laundry section below); one that's already
+ *                          configured but announcing gets its address
+ *                          re-sent — see reclaimAddress().
  *   0x82 REPORT          — reply to POLL. Payload: repeated
  *                          [sensorType 1B][value float32 4B] tuples.
  *   0x83 ACK             — generic acknowledgement for ASSIGN/SET_RELAY.
  *   0x84 DIAL_STATE      — reply to POLL_DIAL (see below).
  *   0x85 ZONE_AUDIO_STATE — reply to POLL_ZONE_AUDIO (see below).
+ *   0x88 LAUNDRY_STATE   — reply to POLL_LAUNDRY (see below).
  *
  * Sensor type byte (REPORT payload):
  *   0x01 temperature (°F)   0x02 humidity (%RH)   0x03 pressure (hPa)
@@ -124,7 +142,7 @@
  * the original 27B so none of those offsets ever had to move): [weekday
  * 1B: 0=Sunday..6=Saturday][month 1B: 1-12][day 1B: 1-31][weatherCategory
  * 1B: astro.js's own small icon enum — 0=clear,1=partlyCloudy,2=cloudy,
- * 3=fog,4=drizzle,5=rain,6=snow,7=thunderstorm, see its weatherCategory()
+ * 3=fog,4=drizzle,5=rain,6=snow,7=thunderstorm,8=clearNight,9=partlyCloudyNight, see its weatherCategory()
  * for the WMO-code mapping this simplifies — the dial only ever needs to
  * know how to DRAW each of these 8 values, never the raw WMO table][
  * rainHour 1B: hour-of-day (0-23) rain is first expected TODAY, or 255 if
@@ -153,8 +171,8 @@
  * tapEvent values: 0=none, 1=wake (idle→clock), 2=menuSelect, 4=returnToMenu
  * (tapped/pressed on Thermostat or Status, both purely local dial-side
  * navigation, same as wake/menuSelect — never acted on server-side). 3=
- * toggle Spotify-enabled for this dial's sound zone — only acted on when
- * mode=sound (see pollAllDials()). This is strictly the same "zone on/off"
+ * toggle Spotify-enabled for this dial's sound zone — acted on regardless
+ * of mode (see pollAllDials()). This is strictly the same "zone on/off"
  * Spotify gate the web app's toggle is, never touches override inputs. 5=
  * markMaintenanceDone — the Status screen's "Mark Done" button, shown only
  * while something's actually due. Acted on regardless of `mode`, unlike
@@ -210,6 +228,24 @@
  * input] — read straight into sound.js's reportActiveSource(), which is
  * display-only state, never fed back into a command.
  *
+ * ── Laundry node (rs485_node firmware, ROLE_LAUNDRY) ─────────────────────────
+ * The laundry room's lint-trap light: red blinks while the trap is due and
+ * the door is open, a reset button zeroes the count. The dryer-load count
+ * and threshold live in laundry.js; the node only does door/button/lights.
+ * It registers itself: an ANNOUNCE with the laundry capability bit makes
+ * laundry.js configure it as kind 'laundry' and assign an address, no
+ * Console step (see onLaundryAnnounce()). Polled in the ordinary pollAll()
+ * cycle like zoneAudio.
+ *
+ * POLL_LAUNDRY payload (master→laundry, 1B): [flags: bit0 lintDue, bit1
+ * resetAck — set once a reply has shown resetPending and the count has
+ * been zeroed; the node clears its latch on seeing it].
+ *
+ * LAUNDRY_STATE payload (laundry→master reply, 1B): [flags: bit0
+ * doorOpen, bit1 resetPending — the button was pressed and not yet acked;
+ * stays set across polls until resetAck arrives, so a press made while the
+ * Pi is restarting still lands].
+ *
  * ── Remote firmware update (RP2040 nodes only — see firmwareUpdate.js) ───
  * The Pi has no USB wire to a deployed node, only this RS485 pair — so
  * "flash it remotely" means pushing a new image over the SAME half-duplex
@@ -253,7 +289,7 @@
  *                  ok=0 and keeps running the current firmware, untouched.
  * 0x09 GET_LOG   (master→node) — payload: none. Node replies LOG_LINE with
  *                  its next buffered debug line, if any queued — see
- *                  rs485_node.ino's logLine() — so field debug output
+ *                  rs485_node/src/core/Core.h's logLine() — so field debug output
  *                  (BME680/SCD41 not found, dial I2C errors, etc.) is
  *                  visible from the Console's existing log Terminal panel
  *                  without a USB cable, tagged by node name (see
@@ -293,13 +329,37 @@ const { sendPush } = require('./mail');
 const SYNC = 0xaa;
 const CMD = {
   POLL: 0x01, ASSIGN: 0x02, SET_RELAY: 0x03, POLL_DIAL: 0x04, POLL_ZONE_AUDIO: 0x05,
-  FW_BEGIN: 0x06, FW_CHUNK: 0x07, FW_END: 0x08, GET_LOG: 0x09, CHECK_OTA: 0x0A,
+  FW_BEGIN: 0x06, FW_CHUNK: 0x07, FW_END: 0x08, GET_LOG: 0x09, CHECK_OTA: 0x0A, POLL_LAUNDRY: 0x0B, DISCOVER: 0x0C,
   ANNOUNCE: 0x81, REPORT: 0x82, ACK: 0x83, DIAL_STATE: 0x84, ZONE_AUDIO_STATE: 0x85,
-  FW_ACK: 0x86, LOG_LINE: 0x87,
+  FW_ACK: 0x86, LOG_LINE: 0x87, LAUNDRY_STATE: 0x88,
 };
+// ANNOUNCE's node id — MUST match rs485_node/src/core/Core.h's ROLE_ list.
+// label/zoneId prefill the Console's setup (zoneId is the thermostat or
+// monitor zone the board serves — still editable there); kinds are the
+// nodeRegistry kinds that fit the board, the first being the default.
+const SENSOR_KINDS = ['thermostat', 'monitor', 'other'];
+const NODE_ROLES = {
+  1: { name: 'kitchen', label: 'Kitchen', kinds: SENSOR_KINDS, zoneId: 'downstairs' },
+  2: { name: 'great_room', label: 'Great Room', kinds: SENSOR_KINDS, zoneId: null },
+  3: { name: 'dining_room', label: 'Dining Room', kinds: SENSOR_KINDS, zoneId: null },
+  4: { name: 'laundry_room', label: 'Laundry', kinds: ['laundry'], zoneId: null },
+  5: { name: 'bedroom_1', label: 'Bedroom 1', kinds: SENSOR_KINDS, zoneId: 'upstairs' },
+  6: { name: 'bedroom_2', label: 'Bedroom 2', kinds: SENSOR_KINDS, zoneId: 'upstairs' },
+  7: { name: 'primary_suite', label: 'Primary Suite', kinds: SENSOR_KINDS, zoneId: 'primary-suite' },
+  8: { name: 'foyer', label: 'Foyer', kinds: SENSOR_KINDS, zoneId: 'upstairs' },
+  9: { name: 'lounge', label: 'Lounge', kinds: SENSOR_KINDS, zoneId: null },
+  10: { name: 'office', label: 'Office', kinds: SENSOR_KINDS, zoneId: 'office' },
+  11: { name: 'attic', label: 'Attic', kinds: ['monitor', 'thermostat', 'other'], zoneId: 'attic' },
+  32: { name: 'zone_audio', label: 'Zone Audio', kinds: ['zoneAudio'], zoneId: null },
+};
+// ANNOUNCE's module list — MUST match Core.h's MODULE_ list.
+const MODULE_TYPES = { 1: 'climate', 2: 'dialBridge', 3: 'motion', 4: 'lintLight', 5: 'zoneAudio' };
+// Set by init() — rs485.js can't require nodeRegistry (it requires this
+// file), so the registry arrives as a callback, same one pollAll() gets.
+let configuredNodes = () => [];
 const ACTIVE_SOURCE_NAME = { 0: 'off', 1: 'spotify', 2: 'override1', 3: 'override2' };
 // motion: a PIR wired directly to an RS485 node's own GPIO (see
-// rs485_node.ino's HAS_PIR/PIR_PIN) — reported every cycle like any other
+// rs485_node/src/modules/MotionSensor.h) — reported every cycle like any other
 // reading (1.0 = a rising edge was seen since the last report, 0.0
 // otherwise — the node latches and clears this itself so a brief pulse
 // between polls is never missed), not just an on/off level. See pollAll()
@@ -396,7 +456,7 @@ const RECONNECT_INTERVAL_MS = 10000; // how often to retry opening the port afte
 const DIAL_POLL_RESPONSE_TIMEOUT_MS = 200;
 // Real production evidence, a genuine A/B comparison on the SAME hardware
 // with the SCD41-on-the-dial-cable relay fix already in place both times
-// (see rs485_node.ino's header): at 120ms, RS485 corruption was mild and
+// (see rs485_node/src/modules/DialBridge.h's header): at 120ms, RS485 corruption was mild and
 // self-healing (a miss or two, recovered within a poll); at 20ms it produced
 // a continuous storm (100+ consecutive misses, not self-healing) on the same
 // Pi/adapter. That whole tuning exercise assumed this loop NEEDED to be fast
@@ -428,6 +488,9 @@ const DIAL_TAP_EVENT = { none: 0, wake: 1, menuSelect: 2, toggleSpotifyEnabled: 
 // isn't needed here (the actual audio switching already happened locally
 // on the node, independent of this poll).
 const ZONE_AUDIO_POLL_RESPONSE_TIMEOUT_MS = 2000;
+// The laundry node answers straight from RAM (no sensor read), so a short
+// timeout keeps a missing one from stalling the whole sweep.
+const LAUNDRY_POLL_RESPONSE_TIMEOUT_MS = 500;
 
 // ── Remote firmware update — see this file's header for the protocol ────
 const FW_CHUNK_DATA_LEN = 32; // + 2B seq = 34B payload, under MAX_PAYLOAD_LEN (40)
@@ -443,7 +506,7 @@ const LOG_POLL_INTERVAL_MS = 3000;
 const LOG_POLL_RESPONSE_TIMEOUT_MS = 500;
 
 // Standard CRC-32 (IEEE 802.3 / zlib) — must match crc32Update() in
-// rs485_node.ino/zone_audio_node.ino bit-for-bit, since FW_END's whole-image
+// rs485_node/src/core/Core.h bit-for-bit, since FW_END's whole-image
 // check is only meaningful if both sides compute the identical value.
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -493,6 +556,7 @@ let rxBuffer = Buffer.alloc(0);
 let pendingReportResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL
 let pendingDialResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL_DIAL
 let pendingZoneAudioResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL_ZONE_AUDIO
+let pendingLaundryResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL_LAUNDRY
 let pendingFwResolvers = new Map(); // address -> resolve fn, for the current in-flight FW_BEGIN/CHUNK/END
 let pendingLogResolvers = new Map(); // address -> resolve fn, for the current in-flight GET_LOG
 
@@ -529,11 +593,10 @@ const pollingAddresses = new Set();
 // mock mode) — or every later queued caller waits forever.
 //
 // Released BUS_TURNAROUND_MS late: the Pi has the full reply in hand
-// before the replying node has dropped its driver enable. rs485_node.ino
-// firmware before the sendFrame() timing fix held DE ~10ms past its last
-// byte on 35-36B frames, and the next exchange's frame, written the
-// instant the lock freed, collided with it — every node then logged that
-// frame as a CRC mismatch / frame stall, and its target missed the poll.
+// before the replying node has dropped its driver enable — node firmware
+// before the sendFrame() timing fix held DE ~10ms past its last byte on
+// 35-36B frames, long enough to overlap a frame written the instant the
+// lock freed.
 const BUS_TURNAROUND_MS = 12;
 let busLockTail = Promise.resolve();
 function acquireBusLock() {
@@ -871,10 +934,54 @@ function warnUnsolicited(addr, cmd) {
   console.warn(`[RS485] Unsolicited reply cmd=0x${cmd.toString(16)} from addr=${addr} — no request pending (late reply or out-of-turn TX)`);
 }
 
+// Which board an ANNOUNCE came from and what it carries — role/modules are
+// null for firmware from before node ids existed.
+function parseAnnounce(payload) {
+  const roleId = payload.length >= 10 ? payload[9] : null;
+  const count = payload.length >= 11 ? payload[10] : 0;
+  return {
+    uniqueId: payload.subarray(0, 8).toString('hex'),
+    role: roleId == null ? null : (NODE_ROLES[roleId]?.name ?? `unknown-${roleId}`),
+    modules: payload.length >= 11 ? [...payload.subarray(11, 11 + count)].map(t => MODULE_TYPES[t] ?? `unknown-${t}`) : null,
+  };
+}
+function roleInfo(role) {
+  return Object.values(NODE_ROLES).find(r => r.name === role) || null;
+}
+
+// A configured node only announces after losing its EEPROM-stored address —
+// a reflash, a flash_nuke, or a different node build (see rs485_node's
+// src/core/Runtime.h loadAddressFromEEPROM()). The Console hides configured
+// nodes from New Nodes, so
+// one used to sit invisible at address 0 until it was deleted and
+// re-added; now it gets its registered address straight back. To
+// commission a board from scratch instead, delete it in the Console first.
+const RECLAIM_COOLDOWN_MS = 4000; // the node answers every DISCOVER (5s) until its ASSIGN lands — once per announce at most
+const reclaimSentAt = new Map(); // uniqueId -> ms
+function reclaimAddress(node, { role, modules }) {
+  const now = Date.now();
+  if (now - (reclaimSentAt.get(node.uniqueId) || 0) < RECLAIM_COOLDOWN_MS) return;
+  reclaimSentAt.set(node.uniqueId, now);
+  console.log(`[RS485] Node "${node.name}" is announcing (its address was wiped — reflash or a different node build) — re-sending address ${node.busAddress}.`);
+  const info = roleInfo(role);
+  // laundry.js re-registers a laundry room board on its own (onLaundryAnnounce()).
+  if (info && role !== 'laundry_room' && !info.kinds.includes(node.kind)) {
+    console.warn(`[RS485] Node "${node.name}" is now the ${info.label} build but is set up as kind '${node.kind}' — fix its type in the Console.`);
+  }
+  if (role) require('./nodeRegistry').setNodeIdentity(node.uniqueId, { role, modules }).catch(err => console.warn('[RS485] Couldn\'t record node identity:', err.message));
+  reassignAddress(node.uniqueId, node.busAddress);
+}
+
 function handleFrame(addr, cmd, payload) {
   if (cmd === CMD.ANNOUNCE && addr === 0x00) {
-    const uniqueId = payload.subarray(0, 8).toString('hex');
-    pendingNodes.set(uniqueId, { uniqueId, lastSeenAt: Date.now() });
+    if (payload.length < 9) return;
+    const announced = parseAnnounce(payload);
+    const { uniqueId, role, modules } = announced;
+    const known = configuredNodes().find(n => n.uniqueId === uniqueId);
+    if (known && known.busAddress != null) reclaimAddress(known, announced);
+    else pendingNodes.set(uniqueId, { uniqueId, role, modules, lastSeenAt: Date.now() });
+    // Lazily required, same load-order reasoning as sound/thermostat below.
+    if (role === 'laundry_room') require('./laundry').onLaundryAnnounce(uniqueId);
     return;
   }
   if (cmd === CMD.REPORT) {
@@ -910,6 +1017,14 @@ function handleFrame(addr, cmd, payload) {
     if (!resolve || payload.length < 1) return;
     resolve({ activeSource: payload[0] });
     pendingZoneAudioResolvers.delete(addr);
+    return;
+  }
+  if (cmd === CMD.LAUNDRY_STATE) {
+    const resolve = pendingLaundryResolvers.get(addr);
+    if (!resolve) { warnUnsolicited(addr, cmd); return; }
+    if (payload.length < 1) return;
+    resolve({ doorOpen: !!(payload[0] & 0x01), resetPending: !!(payload[0] & 0x02) });
+    pendingLaundryResolvers.delete(addr);
     return;
   }
   if (cmd === CMD.FW_ACK) {
@@ -1108,6 +1223,43 @@ async function pollZoneAudioNode(address, zoneId) {
   });
 }
 
+// Same shape as pollZoneAudioNode() above. Resolves with the node's
+// { doorOpen, resetPending }, or null on a miss — pollAll() hands a reply
+// to laundry.js's handleNodeState().
+async function pollLaundryNode(address) {
+  const laundrySvc = require('./laundry');
+  if (usingMock) return null;
+  const release = await acquireBusLock();
+  return new Promise((resolve) => {
+    const label = `addr=${address} (laundry)`;
+    const { lintDue, resetAck } = laundrySvc.getNodePush();
+    const frame = buildFrame(address, CMD.POLL_LAUNDRY, Buffer.from([(lintDue ? 1 : 0) | (resetAck ? 2 : 0)]));
+    const timeout = setTimeout(() => {
+      pendingLaundryResolvers.delete(address);
+      release();
+      const misses = (consecutiveMisses.get(address) || 0) + 1;
+      consecutiveMisses.set(address, misses);
+      if (shouldLogMiss(misses)) {
+        console.warn(`[RS485] Poll ${label} — NO RESPONSE (timed out after ${LAUNDRY_POLL_RESPONSE_TIMEOUT_MS}ms, ${misses} in a row) — sent ${frame.length}B: ${frame.toString('hex')}`);
+      }
+      alertNodeDown(address, label, misses);
+      resolve(null);
+    }, LAUNDRY_POLL_RESPONSE_TIMEOUT_MS);
+    pendingLaundryResolvers.set(address, (state) => {
+      clearTimeout(timeout);
+      release();
+      const priorMisses = consecutiveMisses.get(address) || 0;
+      if (priorMisses > 0) {
+        console.log(`[RS485] Poll ${label} — RECOVERED after ${priorMisses} consecutive misses`);
+        alertNodeRecovered(address, label, priorMisses);
+      }
+      consecutiveMisses.set(address, 0);
+      resolve(state);
+    });
+    writeFrame(frame);
+  });
+}
+
 // ── Remote firmware update ──────────────────────────────────────────────
 // One request/reply exchange over the FW_* protocol — mirrors pollNode()'s
 // shape (promise + timeout + pendingFwResolvers) but generic over which
@@ -1276,7 +1428,7 @@ async function pollAll(getConfiguredNodes) {
   // root cause, found directly on the hardware: a firmware reflash had
   // wiped that node's EEPROM-persisted bus address back to unconfigured
   // (0x00) — the ~5s TX blink that looked like activity was actually its
-  // own ANNOUNCE beacon (ANNOUNCE_INTERVAL_MS, rs485_node.ino), not a
+  // own ANNOUNCE beacon (ANNOUNCE_INTERVAL_MS, rs485_node/src/core/Core.h), not a
   // reply to anything this file sent — completely unrelated to
   // CMD_CHECK_OTA. Re-addressed via the Console and confirmed working
   // again. Safe to re-enable: that node's currently-flashed firmware
@@ -1288,6 +1440,17 @@ async function pollAll(getConfiguredNodes) {
     if (node.kind === 'zoneAudio') {
       if (!node.zoneId) continue;
       await pollZoneAudioNode(node.busAddress, node.zoneId);
+      continue;
+    }
+    if (node.kind === 'laundry') {
+      const state = await pollLaundryNode(node.busAddress);
+      if (state) {
+        try {
+          await require('./laundry').handleNodeState(state);
+        } catch (err) {
+          console.warn('[RS485] Laundry node state rejected:', err.message);
+        }
+      }
       continue;
     }
     if (!node.zoneId) continue;
@@ -1468,7 +1631,7 @@ async function pollAllDials(getConfiguredNodes) {
     // completely SILENTLY on timeout — no warning, no miss count, nothing —
     // unlike pollNode()'s explicit "NO RESPONSE" tracking below. A real bug
     // (the RP2040's own MAX_PAYLOAD_LEN not raised alongside the 48B
-    // payload — see rs485_node.ino) broke every single POLL_DIAL exchange
+    // payload — see rs485_node/src/core/Core.h) broke every single POLL_DIAL exchange
     // for days with the Console showing a spotless log the whole time,
     // because there was nowhere for a failure here to ever show up. Tracked
     // in its own map, not pollNode()'s shared `consecutiveMisses` — this is
@@ -1503,8 +1666,10 @@ async function pollAllDials(getConfiguredNodes) {
     if (!reply) continue;
 
     // Strictly the Spotify-enable gate — see sound.js's header. Checked
-    // independent of `changed`, which is only about the volume value.
-    if (reply.mode === DIAL_MODE.sound && reply.tapEvent === DIAL_TAP_EVENT.toggleSpotifyEnabled && node.soundZoneId) {
+    // independent of `changed`, which is only about the volume value. Not
+    // gated on mode: dial firmware 1.2.0+ sends it from the menu's Spotify
+    // Zone item (no Sound screen anymore), which reports mode=thermostat.
+    if (reply.tapEvent === DIAL_TAP_EVENT.toggleSpotifyEnabled && node.soundZoneId) {
       try {
         const current = soundSvc.getState().zones.find(z => z.id === node.soundZoneId);
         await soundSvc.setZoneEnabled(node.soundZoneId, !current?.spotifyEnabled);
@@ -1560,26 +1725,78 @@ async function pollAllDials(getConfiguredNodes) {
 }
 
 // ── Public API ───────────────────────────────────────────────────────────
+// role/modules come from the node's own ANNOUNCE (null for older firmware);
+// label/defaultKind/hasDial prefill the Console's setup.
 function getPending() {
-  return Array.from(pendingNodes.values()).map(n => ({ uniqueId: n.uniqueId }));
+  return Array.from(pendingNodes.values()).map(n => {
+    const info = roleInfo(n.role);
+    return {
+      uniqueId: n.uniqueId,
+      role: n.role,
+      modules: n.modules,
+      label: info?.label ?? null,
+      defaultKind: info?.kinds[0] ?? null,
+      defaultZoneId: info?.zoneId ?? null,
+      hasDial: n.modules ? n.modules.includes('dialBridge') : null,
+    };
+  });
 }
 
 // Assigns the next free bus address (1-250) and tells the node to adopt it.
 // Called once, when a pending node is named/configured via the Console.
+function buildAssignFrame(uniqueId, addr) {
+  const idBytes = Buffer.from(uniqueId, 'hex');
+  return buildFrame(0x00, CMD.ASSIGN, Buffer.concat([idBytes, Buffer.from([addr])]));
+}
+
+// Picks the address synchronously (the caller stores it right away); the
+// ASSIGN itself waits its turn on the bus lock like every other frame.
 function assignAddress(uniqueId, usedAddresses) {
   let addr = 1;
   const used = new Set(usedAddresses);
   while (used.has(addr) && addr < 250) addr++;
-  const idBytes = Buffer.from(uniqueId, 'hex');
-  const payload = Buffer.concat([idBytes, Buffer.from([addr])]);
-  writeFrame(buildFrame(0x00, CMD.ASSIGN, payload));
-  pendingNodes.delete(uniqueId);
+  reassignAddress(uniqueId, addr);
   return addr;
+}
+
+// Sends ASSIGN under the bus lock, held for the frame's ~15ms on the wire —
+// also how an already-configured node announcing again (a reflash/nuke
+// wiped its EEPROM) gets its registered address back (reclaimAddress()).
+async function reassignAddress(uniqueId, addr) {
+  pendingNodes.delete(uniqueId);
+  const release = await acquireBusLock();
+  writeFrame(buildAssignFrame(uniqueId, addr));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+}
+
+// ── Discovery — the one window an unconfigured node may transmit in ────
+// Unconfigured nodes never speak on their own (see ANNOUNCE in this file's
+// header): this broadcasts DISCOVER and then keeps holding the bus lock for
+// DISCOVER_SLOTS × DISCOVER_SLOT_MS while any of them answer, each in a
+// random slot — so an ANNOUNCE can only ever collide with another new
+// node's ANNOUNCE (both just retry next round), never with a poll. Costs
+// ~5% of bus time at this cadence.
+const DISCOVER_INTERVAL_MS = 5000;
+const DISCOVER_SLOTS = 10;
+const DISCOVER_SLOT_MS = 20; // must match Runtime.h's DISCOVER_SLOT_MS — an ANNOUNCE is ~18B ≈ 19ms at 9600 baud
+const DISCOVER_WINDOW_MS = DISCOVER_SLOTS * DISCOVER_SLOT_MS + 60; // + the last slot's own frame time and USB latency
+let discoverTimer = null;
+async function discoverLoop() {
+  if (!usingMock) {
+    const release = await acquireBusLock();
+    writeFrame(buildFrame(0x00, CMD.DISCOVER, Buffer.from([DISCOVER_SLOTS])));
+    await new Promise((resolve) => setTimeout(resolve, DISCOVER_WINDOW_MS));
+    release();
+  }
+  discoverTimer = setTimeout(discoverLoop, DISCOVER_INTERVAL_MS);
 }
 
 let pollTimer = null;
 function init(getConfiguredNodes) {
+  configuredNodes = getConfiguredNodes;
   openTransport();
+  discoverLoop(); // self-reschedules
   pollAll(getConfiguredNodes); // self-reschedules — see its own comment
   pollAllDials(getConfiguredNodes); // self-reschedules — see its own comment
   pollNodeLog(getConfiguredNodes); // self-reschedules — see its own comment
@@ -1593,4 +1810,4 @@ function isBusDown() {
 // address must currently be idle (not mid-poll/mid-dial-sweep) — callers
 // needing a node's live busAddress should read it from nodeRegistry, same
 // as everywhere else in this codebase.
-module.exports = { init, getPending, assignAddress, isBusDown, flashFirmware, CMD, SENSOR_TYPE, DIAL_MODE };
+module.exports = { init, getPending, assignAddress, reassignAddress, isBusDown, flashFirmware, CMD, SENSOR_TYPE, DIAL_MODE };

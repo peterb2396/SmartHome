@@ -99,8 +99,8 @@ const TICK_MS = 30000;
 
 // Same hard safety range as thermostat.js — freeze/mold protection applies
 // to every zone in the house regardless of which heating plant serves it.
-const SAFETY_MIN_F = 60;
-const SAFETY_MAX_F = 75;
+const SAFETY_MIN_F = 55;
+const SAFETY_MAX_F = 85;
 
 // Confirmed via i2cdetect against real hardware (A1 jumper bridged) — same
 // address as before the re-piping, only the zone wiring on this board

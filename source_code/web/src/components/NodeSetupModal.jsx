@@ -4,12 +4,13 @@ const KIND_OPTIONS = [
   { value: "thermostat", label: "Thermostat zone (SCD41 only — CO2)" },
   { value: "monitor",    label: "Monitor-only zone (BME680 + SCD41)" },
   { value: "zoneAudio",  label: "Zone audio hardware (speaker amp)" },
+  { value: "laundry",    label: "Laundry lint-trap light" },
   { value: "other",      label: "Other" },
 ];
 
 // `kind` is a node's own sensor role — it no longer has a 'dial' value.
 // A wall dial is a separate ESP32 board bridged over I2C to one of these
-// RP2040 sensor nodes (see rs485_node.ino's header) and is represented
+// RP2040 sensor nodes (see rs485_node/src/modules/DialBridge.h's header) and is represented
 // here by the independent `hasDial` flag, orthogonal to `kind`: a
 // thermostat/monitor node can also carry a dial (the common case — one
 // mass-produced board per room), or a dial can be paired with a
@@ -33,10 +34,13 @@ function needsSoundZone(hasDial) {
 // Naming/setup portal for a node discovered on the RS485 bus. Fully wired
 // to the real node-registry API.
 export default function NodeSetupModal({ node, zones, soundZones, onClose, onSave }) {
-  const [name, setName] = useState(node.name || "");
-  const [kind, setKind] = useState(node.kind || "thermostat");
+  // A board running node-id firmware says which room it is in its own
+  // ANNOUNCE — a new one arrives with label/defaultKind/defaultZoneId/
+  // hasDial prefilled from that (see rs485.js's getPending()).
+  const [name, setName] = useState(node.name || node.label || "");
+  const [kind, setKind] = useState(node.kind || node.defaultKind || "thermostat");
   const [hasDial, setHasDial] = useState(!!node.hasDial);
-  const [zoneId, setZoneId] = useState(node.zoneId || "");
+  const [zoneId, setZoneId] = useState(node.zoneId || node.defaultZoneId || "");
   const [soundZoneId, setSoundZoneId] = useState(node.soundZoneId || "");
   // How much this node's own temp/humidity/co2 readings count toward its
   // zone's blended value relative to other nodes sharing the same zoneId —
@@ -50,7 +54,7 @@ export default function NodeSetupModal({ node, zones, soundZones, onClose, onSav
 
   function handleKindChange(nextKind) {
     setKind(nextKind);
-    if (nextKind === "zoneAudio") setHasDial(false); // zoneAudio is separate amp hardware, never carries a dial
+    if (nextKind === "zoneAudio" || nextKind === "laundry") setHasDial(false); // separate single-purpose hardware, never carries a dial
   }
 
   function handleSave() {
@@ -89,7 +93,7 @@ export default function NodeSetupModal({ node, zones, soundZones, onClose, onSav
 
         <div style={{ padding: "1.5rem" }}>
           <p style={{ margin: "0 0 1.25rem", color: "var(--text-muted)", fontSize: "0.78rem", fontFamily: "monospace" }}>
-            {node.uniqueId}
+            {node.uniqueId}{node.role ? ` · ${node.role} build` : ""}{node.modules?.length ? ` · ${node.modules.join(", ")}` : ""}
           </p>
 
           <div style={{ marginBottom: "1.25rem" }}>
@@ -108,7 +112,7 @@ export default function NodeSetupModal({ node, zones, soundZones, onClose, onSav
             </select>
           </div>
 
-          {kind !== "zoneAudio" && (
+          {kind !== "zoneAudio" && kind !== "laundry" && (
             <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: "1.25rem", cursor: "pointer" }}>
               <input type="checkbox" checked={hasDial} onChange={e => setHasDial(e.target.checked)} style={{ width: 16, height: 16 }} />
               <span style={{ fontWeight: 600, fontSize: "0.85rem", color: "var(--text-primary)" }}>Has a wall dial attached (I2C)</span>

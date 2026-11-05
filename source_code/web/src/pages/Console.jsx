@@ -325,7 +325,10 @@ export default function Console() {
                       display: "flex", justifyContent: "space-between", alignItems: "center",
                       background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 10, padding: "0.6rem 0.85rem",
                     }}>
-                      <span style={{ fontFamily: "monospace", fontSize: "0.8rem", color: "#92400e" }}>{n.uniqueId}</span>
+                      <span style={{ fontSize: "0.8rem", color: "#92400e" }}>
+                        {n.label && <strong style={{ marginRight: 8 }}>{n.label}</strong>}
+                        <span style={{ fontFamily: "monospace" }}>{n.uniqueId}</span>
+                      </span>
                       <button onClick={() => setSetupNode(n)} style={{
                         padding: "0.35rem 0.8rem", background: "var(--accent)", color: "white", border: "none",
                         borderRadius: 8, fontWeight: 600, fontSize: "0.8rem", cursor: "pointer",
@@ -345,7 +348,7 @@ export default function Console() {
                   }}>
                     <div>
                       <div style={{ fontWeight: 600, fontSize: "0.85rem", color: colors.textPrimary }}>{n.name}</div>
-                      <div style={{ fontSize: "0.75rem", color: colors.textMuted }}>{n.kind}{n.zoneId ? ` · ${n.zoneId}` : ""}</div>
+                      <div style={{ fontSize: "0.75rem", color: colors.textMuted }}>{n.kind}{n.zoneId ? ` · ${n.zoneId}` : ""}{n.role ? ` · ${n.role} build` : ""}</div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                       <NodeFlashControl uniqueId={n.uniqueId} firmwareFiles={firmwareFiles} />

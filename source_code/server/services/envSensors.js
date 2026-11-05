@@ -31,7 +31,7 @@ const ENV_RANGES = {
   // for how this is applied.
   humidity: { warnLow: 30, warnHigh: 50, hysteresis: 2 },  // %RH
   co2:      { warn: 1000, danger: 2000 },   // ppm
-  voc:      { warn: 50, danger: 25 },       // 0-100 heuristic score, higher = cleaner (see rs485_node.ino)
+  voc:      { warn: 50, danger: 25 },       // 0-100 heuristic score, higher = cleaner (see rs485_node/src/modules/ClimateSensors.h)
 };
 
 // `wasWarn` — this type's PREVIOUS status for the same zone, if the

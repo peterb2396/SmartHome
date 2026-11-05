@@ -1,6 +1,19 @@
 import { useState } from "react";
 import { FaTrash, FaPlus } from "react-icons/fa";
 
+// Mirror thermostat.js's TARGET_MIN_F/TARGET_MAX_F (the server re-clamps on save).
+const TARGET_MIN = 60;
+const TARGET_MAX = 75;
+
+// Typed text lives in `targetText` and is only clamped on blur, step, or
+// save — clamping every keystroke turned the "7" of "72" into 60 (then
+// "602" into 75), so typing could only ever land on the two limits.
+// Unparseable text falls back to the block's last committed target.
+function clampTarget(text, fallback) {
+  const n = parseFloat(text);
+  return Number.isFinite(n) ? Math.min(TARGET_MAX, Math.max(TARGET_MIN, n)) : fallback;
+}
+
 const DAY_OPTIONS = [
   { value: "all", label: "Every day" },
   { value: 0, label: "Sunday" },
@@ -26,8 +39,17 @@ export default function ScheduleModal({ zone, onClose, onSave }) {
   function removeBlock(i) {
     setBlocks(prev => prev.filter((_, idx) => idx !== i));
   }
+  function commitTarget(i, delta = 0) {
+    setBlocks(prev => prev.map((b, idx) => {
+      if (idx !== i) return b;
+      const typed = clampTarget(b.targetText, b.target);
+      return { ...b, target: clampTarget(typed + delta, typed), targetText: undefined };
+    }));
+  }
   function handleSave() {
-    onSave(zone.id, blocks);
+    // Also commits a field still being typed in — tapping Save on iOS
+    // doesn't blur the input first.
+    onSave(zone.id, blocks.map(({ targetText, ...b }) => ({ ...b, target: clampTarget(targetText, b.target) })));
     onClose();
   }
 
@@ -48,6 +70,11 @@ export default function ScheduleModal({ zone, onClose, onSave }) {
             .schedule-block-row select { flex-basis: 100% !important; }
             .schedule-target-input { flex: 0 0 64px !important; min-width: 64px !important; }
           }
+          /* Mobile browsers never draw number spinners, so the -/+ buttons
+             replace them everywhere instead of doubling up on desktop. */
+          .schedule-target-input { -moz-appearance: textfield; appearance: textfield; }
+          .schedule-target-input::-webkit-inner-spin-button,
+          .schedule-target-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
         `}</style>
         <div style={{
           background: "linear-gradient(135deg, var(--accent), var(--accent-dark))",
@@ -75,9 +102,18 @@ export default function ScheduleModal({ zone, onClose, onSave }) {
               <input type="time" value={b.start} onChange={e => updateBlock(i, { start: e.target.value })} style={{ ...inputStyle, flex: "1.2", minWidth: 118 }} />
               <span style={{ color: "var(--text-muted)" }}>–</span>
               <input type="time" value={b.end} onChange={e => updateBlock(i, { end: e.target.value })} style={{ ...inputStyle, flex: "1.2", minWidth: 118 }} />
-              <input type="number" min={60} max={75} value={b.target} className="schedule-target-input"
-                onChange={e => updateBlock(i, { target: Math.min(75, Math.max(60, Number(e.target.value) || 60)) })}
-                style={{ ...inputStyle, flex: "0 0 56px", minWidth: 56, textAlign: "center" }} />
+              <div style={{ display: "flex", alignItems: "center", gap: 4, flex: "0 0 auto" }}>
+                <button type="button" aria-label="Lower target" onClick={() => commitTarget(i, -1)}
+                  disabled={clampTarget(b.targetText, b.target) <= TARGET_MIN} style={stepButtonStyle}>−</button>
+                <input type="number" inputMode="numeric" min={TARGET_MIN} max={TARGET_MAX} className="schedule-target-input"
+                  value={b.targetText ?? b.target}
+                  onChange={e => updateBlock(i, { targetText: e.target.value })}
+                  onBlur={() => commitTarget(i)}
+                  onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  style={{ ...inputStyle, flex: "0 0 56px", minWidth: 56, textAlign: "center" }} />
+                <button type="button" aria-label="Raise target" onClick={() => commitTarget(i, 1)}
+                  disabled={clampTarget(b.targetText, b.target) >= TARGET_MAX} style={stepButtonStyle}>+</button>
+              </div>
               <span style={{ color: "var(--text-muted)", fontSize: "0.8rem" }}>°F</span>
               <button onClick={() => removeBlock(i)} style={{
                 background: "none", border: "none", color: "var(--danger)", cursor: "pointer", fontSize: "0.9rem",
@@ -111,3 +147,8 @@ const inputStyle = {
   outline: "none", boxSizing: "border-box", minWidth: 0,
 };
 const selectStyle = { ...inputStyle };
+const stepButtonStyle = {
+  flex: "0 0 32px", width: 32, height: 32, padding: 0,
+  background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 8,
+  color: "var(--text-primary)", fontSize: "1rem", fontWeight: 700, lineHeight: 1, cursor: "pointer",
+};

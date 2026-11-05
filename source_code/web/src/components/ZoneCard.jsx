@@ -3,8 +3,11 @@ import ThermoDial from "./ThermoDial";
 import EnvironmentRow from "./EnvironmentRow";
 
 const STEP = 1;
-const SAFETY_MIN = 60;
-const SAFETY_MAX = 75;
+// Mirror thermostat.js's TARGET_*_F / SAFETY_*_F.
+const TARGET_MIN = 60;
+const TARGET_MAX = 75;
+const SAFETY_MIN = 55;
+const SAFETY_MAX = 85;
 
 // Mirrors the server-side restriction in server/api/thermostat.js
 // (isAuthorizedUser) — this is just UX (disable + explain instead of a
@@ -106,8 +109,8 @@ export default function ZoneCard({ zone, onStep, onToggle, onOpenSchedule, onBal
         calling={calling}
         coolCalling={coolCalling}
         safety={safety}
-        onStep={delta => onStep(id, Math.max(SAFETY_MIN, Math.min(SAFETY_MAX, target + delta * STEP)))}
-        onCommit={value => onStep(id, Math.max(SAFETY_MIN, Math.min(SAFETY_MAX, value)))}
+        onStep={delta => onStep(id, Math.max(TARGET_MIN, Math.min(TARGET_MAX, target + delta * STEP)))}
+        onCommit={value => onStep(id, Math.max(TARGET_MIN, Math.min(TARGET_MAX, value)))}
       />
 
       {environment && (

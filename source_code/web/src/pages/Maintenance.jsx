@@ -3,6 +3,7 @@ import { FaPlus, FaTools } from "react-icons/fa";
 import { useMaintenance } from "../hooks/useMaintenance";
 import MaintenanceTaskCard  from "../components/MaintenanceTaskCard";
 import MaintenanceTaskModal from "../components/MaintenanceTaskModal";
+import LintTrapCard from "../components/LintTrapCard";
 import Spinner from "../components/Spinner";
 import PageHeader from "../components/PageHeader";
 import { CONTAINER_MEDIUM, pageContainerStyle } from "../styles/tokens";
@@ -47,6 +48,8 @@ export default function Maintenance() {
           {error}
         </div>
       )}
+
+      <LintTrapCard />
 
       {tasks.length === 0 ? (
         <div style={{

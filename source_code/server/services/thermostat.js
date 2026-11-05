@@ -31,7 +31,7 @@
  *   off: no comfort call at all — the zone drifts to whatever temperature
  *        it naturally settles at.
  *
- * The 60-75°F freeze/mold safety floor and ceiling apply UNCONDITIONALLY
+ * The 55°F/85°F freeze/heat safety floor and ceiling apply UNCONDITIONALLY
  * either way — off does not mean unprotected. See updateSafetyState().
  *
  * ── Hardware ──────────────────────────────────────────────────────────
@@ -156,13 +156,17 @@ const TICK_MS = 30000;           // control loop cadence
 // ── Hard safety floor/ceiling ─────────────────────────────────────────────────
 // Comfort logic alone (target ± deadband) already keeps every zone well
 // inside this range in normal operation, since target itself is clamped
-// here. This is the backstop for when that's not enough — target set right
-// at the edge of the allowed range, equipment lag, a failure — freeze/pipe
-// protection on the low end, mold/heat protection on the high end. It wins
-// over the comfort hysteresis outright rather than relying on the band
-// alone. See updateSafetyState().
-const SAFETY_MIN_F = 60;
-const SAFETY_MAX_F = 75;
+// to TARGET_MIN_F-TARGET_MAX_F below. This is the backstop for when that's
+// not enough — target set right at the edge of the allowed range,
+// equipment lag, a failure — freeze/pipe protection on the low end,
+// heat protection on the high end. It wins over the comfort hysteresis
+// outright rather than relying on the band alone. See updateSafetyState().
+const SAFETY_MIN_F = 55;
+const SAFETY_MAX_F = 85;
+// Allowed comfort targets (dial, holds, schedule blocks). Separate from the
+// safety floor/ceiling above, which sit past the target range on both ends.
+const TARGET_MIN_F = 60;
+const TARGET_MAX_F = 75;
 
 // ── I2C board addresses ──────────────────────────────────────────────────────
 // Each is a daisy-chained XL9535/PCA9535-compatible 8-channel board (see
@@ -297,8 +301,8 @@ function copForOutdoorTemp(tempF) {
 
 const THERM_TO_KWH = 29.3001;
 
-function clampToSafetyRange(target) {
-  return Math.min(SAFETY_MAX_F, Math.max(SAFETY_MIN_F, target));
+function clampTarget(target) {
+  return Math.min(TARGET_MAX_F, Math.max(TARGET_MIN_F, target));
 }
 
 // ── In-memory runtime state (ephemeral, like sensorStore) ───────────────────
@@ -407,7 +411,7 @@ const { resolveTarget, isOverridden, nextBoundary } = scheduleUtil;
 // into a violation, and back out of one — since "did the response actually
 // work" matters as much as the initial alert. In normal operation this
 // should essentially never trip, since comfort logic already keeps zones
-// well inside 60-75°F — if it does trip, something's actually wrong
+// well inside 55-85°F — if it does trip, something's actually wrong
 // (equipment down, sensor lag, extreme weather overwhelming capacity).
 // ── Environmental sensors (RS485 zone nodes: BME680 + SCD41) ───────────────
 // Read/classify/alert logic lives in envSensors.js (shared with boiler.js).
@@ -504,7 +508,7 @@ async function tick() {
   // deadband, heat below / cool above) only runs while the zone is on; off
   // just stops steering it, it doesn't disable the zone. The hard safety
   // floor/ceiling is a backstop on top of ALL of this — it wins outright
-  // regardless of on/off if the zone somehow ends up outside 60-75°F
+  // regardless of on/off if the zone somehow ends up outside 55-85°F
   // (see updateSafetyState()).
   //
   // Important: resolveTarget()'s result is NEVER written back to the base
@@ -948,10 +952,10 @@ async function setZone(zoneId, { target, on }) {
   if (!settings.zones[zoneId]) throw new Error(`Unknown zone ${zoneId}`);
   const zs = { ...settings.zones[zoneId] };
   if (typeof on === 'boolean') zs.on = on;
-  // Hard-clamped — the 60-75°F range is a safety limit, not just a default,
+  // Hard-clamped to the 60-75°F target range — a limit, not just a default,
   // so it can't be bypassed via a target that's set outside it either.
   if (typeof target === 'number') {
-    const clamped = clampToSafetyRange(target);
+    const clamped = clampTarget(target);
     zs.target = clamped;
     // Manually nudging the target creates a hold that lasts exactly until
     // whichever block (or gap) is active right now ends — see
@@ -973,7 +977,7 @@ async function setZone(zoneId, { target, on }) {
 async function setZoneSchedule(zoneId, schedule) {
   const settings = getSettings();
   if (!settings.zones[zoneId]) throw new Error(`Unknown zone ${zoneId}`);
-  const clamped = schedule.map(b => ({ ...b, target: clampToSafetyRange(b.target) }));
+  const clamped = schedule.map(b => ({ ...b, target: clampTarget(b.target) }));
   // A freshly-saved schedule invalidates any pending hold from the old one.
   const zs = { ...settings.zones[zoneId], schedule: clamped, override: null };
   const next = { ...settings, zones: { ...settings.zones, [zoneId]: zs } };
