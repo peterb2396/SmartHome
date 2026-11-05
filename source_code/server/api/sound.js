@@ -1,21 +1,25 @@
 /**
  * Sound Routes
  * ─────────────────────────────────────────────────────────────────
- * GET  /sound                    — zone list (volume, spotifyEnabled,
- *                                   hardware-reported activeSource,
- *                                   location) + per-location preset
- *                                   summary + Spotify Connect play-state,
- *                                   merged into one response so the
- *                                   frontend doesn't need multiple requests.
- * POST /sound/zone/:id           — { volumePercent?, spotifyEnabled? }
- * POST /sound/preset/:locationId — toggle "Spotify Downstairs/Upstairs/
- *                                   Outside" — see services/sound.js's
- *                                   header for the exact toggle rule.
+ * GET    /sound                       — zones (channelId/channelName,
+ *                                      hardware-reported activeSource,
+ *                                      location), Spotify channels,
+ *                                      per-location channel summary, and
+ *                                      each channel's librespot state —
+ *                                      one response so the frontend
+ *                                      doesn't need multiple requests.
+ * POST   /sound/zone/:id              — { channelId: number|null } tune a zone
+ * POST   /sound/location/:locationId  — { channelId: number|null } tune every zone in it
+ * POST   /sound/channels              — { name } add a channel (its own Spotify speaker)
+ * PATCH  /sound/channels/:id          — { name } rename one
+ * DELETE /sound/channels/:id          — remove one; its zones go to none
  *
- * See services/sound.js for the 3-tier local-priority design — this file
- * only ever sets the Spotify-enable gate and volume; which input a zone
- * actually plays is decided by that zone's own hardware, not commanded
- * from here.
+ * Every mutation responds with the same `state` shape as GET /sound. See
+ * services/sound.js for the channel design and the 3-tier local-priority
+ * design — this file only ever picks a zone's Spotify channel (zones have
+ * no volume — it's set at the source); which input a zone actually plays
+ * is decided by that zone's own hardware, not commanded from here.
+ * sound.js keeps spotify.js's librespot instances in step on every change.
  */
 
 const router = require('express').Router();
@@ -26,42 +30,34 @@ function getFullState() {
   return { ...soundSvc.getState(), spotify: spotifySvc.getState() };
 }
 
-// Keep spotify.js's routed-zone set in sync with whichever zones
-// currently have Spotify enabled — see spotify.js's header for why this
-// is "which zones," not "which zone." Routing is independent of
-// activeSource: the Pi always sends the stream to every enabled zone and
-// lets that zone's own hardware decide whether to actually use it. Shared
-// by both mutation routes below since a preset toggle changes this exactly
-// as much as a single zone's toggle does.
-function syncRoutedZones() {
-  const routed = soundSvc.getState().zones.filter(z => z.spotifyEnabled).map(z => z.id);
-  spotifySvc.setRoutedZones(routed);
+// null/undefined = none; anything else must be a whole number (validated
+// as a real channel by sound.js).
+function parseChannelId(value) {
+  if (value == null) return null;
+  const n = Number(value);
+  if (!Number.isInteger(n)) throw new Error('channelId must be a channel id or null');
+  return n;
+}
+
+function mutation(handler) {
+  return async (req, res) => {
+    try {
+      await handler(req);
+      res.json({ ok: true, state: getFullState() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  };
 }
 
 router.get('/sound', (req, res) => {
   res.json(getFullState());
 });
 
-router.post('/sound/zone/:id', async (req, res) => {
-  try {
-    const { volumePercent, spotifyEnabled } = req.body;
-    if (typeof volumePercent === 'number') await soundSvc.setZoneVolume(req.params.id, volumePercent);
-    if (typeof spotifyEnabled === 'boolean') await soundSvc.setZoneEnabled(req.params.id, spotifyEnabled);
-    syncRoutedZones();
-    res.json({ ok: true, state: getFullState() });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
-
-router.post('/sound/preset/:locationId', async (req, res) => {
-  try {
-    await soundSvc.togglePreset(req.params.locationId);
-    syncRoutedZones();
-    res.json({ ok: true, state: getFullState() });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
+router.post('/sound/zone/:id', mutation(req => soundSvc.setZoneChannel(req.params.id, parseChannelId(req.body.channelId))));
+router.post('/sound/location/:locationId', mutation(req => soundSvc.setLocationChannel(req.params.locationId, parseChannelId(req.body.channelId))));
+router.post('/sound/channels', mutation(req => soundSvc.addChannel(req.body.name)));
+router.patch('/sound/channels/:id', mutation(req => soundSvc.renameChannel(parseChannelId(req.params.id), req.body.name)));
+router.delete('/sound/channels/:id', mutation(req => soundSvc.removeChannel(parseChannelId(req.params.id))));
 
 module.exports = router;

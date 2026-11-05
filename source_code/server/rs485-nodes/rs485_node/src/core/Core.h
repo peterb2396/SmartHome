@@ -203,6 +203,7 @@ const uint8_t CMD_GET_LOG = 0x09;
 const uint8_t CMD_CHECK_OTA = 0x0A; // see rs485.js's header for the full reasoning
 const uint8_t CMD_POLL_LAUNDRY = 0x0B;
 const uint8_t CMD_DISCOVER = 0x0C;      // broadcast — see Runtime.h's discovery section
+const uint8_t CMD_DIAL_CHANNEL = 0x0D;  // one Spotify channel name for a dial — see DialBridge.h
 const uint8_t CMD_ANNOUNCE = 0x81;
 const uint8_t CMD_REPORT = 0x82;
 const uint8_t CMD_ACK = 0x83;

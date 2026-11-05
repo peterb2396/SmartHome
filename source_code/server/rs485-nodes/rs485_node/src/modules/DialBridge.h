@@ -73,6 +73,24 @@
  *                                           relay"), there's nothing to set:
  *                                           the i2c0 probe just won't find
  *                                           it.
+ * ── Spotify channel list ──────────────────────────────────────────
+ * The dial's Spotify Channel screen lists every channel by name. The Pi
+ * sends the list here (CMD_DIAL_CHANNEL, one frame per channel — see
+ * rs485.js's pushDialChannels()); this module keeps it and reports the
+ * version it holds in every DIAL_STATE reply (byte 8), so the Pi resends
+ * only when it's out of date. The dial then reads one name per ~20ms
+ * exchange from an optional block after the normal push: it asks for an
+ * index in reply byte 21, and gets [CHANNEL_BLOCK_MAGIC][version][count]
+ * [index][channelId][name 24B] back in push bytes 49-77.
+ *
+ * Both sides must agree on that longer exchange, every time: in slave mode
+ * Wire1.write() waits for FIFO space, so writing more than the dial reads
+ * would block this IRQ (core 1) for the Wire timeout on every 20ms poll —
+ * a watchdog reboot loop. So this module advertises the block (push byte
+ * 48 bit2) and only sends it when the dial's latest reply asked for it
+ * (22 bytes, byte 21 != CHANNEL_BLOCK_NOT_WANTED); dial firmware from
+ * before channels sends 21 bytes and keeps getting exactly 49.
+ *
  * One per node — it owns i2c1 (Wire1). List it AFTER a ClimateSensors in
  * NODE_MODULES (see ClimateSensors.h). A motion edge from any
  * MotionSensor on the node (SIGNAL_WAKE) wakes the dial within ~20ms.
@@ -129,6 +147,17 @@ const uint8_t DIAL_I2C_REPLY_LEN = 21;
 // onDialI2CRequest()/dial_node.ino's own DIAL_I2C_PUSH_LEN.
 const uint8_t DIAL_I2C_PUSH_LEN = DIAL_PUSH_LEN + 1;
 
+// The channel-list extension — see this file's header. Must match
+// dial_node.ino's constants of the same names exactly.
+const uint8_t DIAL_I2C_REPLY_LEN_CHANNELS = DIAL_I2C_REPLY_LEN + 1; // byte 21: requested index
+const uint8_t CHANNEL_BLOCK_NOT_WANTED = 0xFE;   // byte 21: send the plain 49-byte push
+const uint8_t CHANNEL_BLOCK_NO_NAME = 0xFF;      // byte 21: block wanted, no particular name
+const uint8_t CHANNEL_BLOCK_MAGIC = 0xC7;
+const uint8_t DIAL_MAX_CHANNELS = 32;            // sound.js's MAX_CHANNELS
+const uint8_t DIAL_CHANNEL_NAME_LEN = 24;        // sound.js's MAX_CHANNEL_NAME_LEN
+const uint8_t DIAL_I2C_PUSH_LEN_CHANNELS = DIAL_I2C_PUSH_LEN + 5 + DIAL_CHANNEL_NAME_LEN;
+const uint8_t PUSH_FLAG_CHANNELS_SUPPORTED = 0x04; // push byte 48 bit2
+
 struct DialState {
   // ── Dial bridge (i2c1, this board as SLAVE — see this file's header) ──
   // dialPushBuf: core 0 publishes the latest RS485-received POLL_DIAL
@@ -153,8 +182,25 @@ struct DialState {
 
   bool relaying = false;           // the dial's last reply carried a valid SCD41 reading
   unsigned long relayDropouts = 0; // valid -> invalid transitions — see onDialI2CReceive()
+
+  // From the dial's latest reply — see this file's header.
+  bool channelBlockWanted = false;
+  uint8_t requestedChannelIndex = CHANNEL_BLOCK_NO_NAME;
 };
 DialState dialState;
+
+// The Pi's Spotify channel list (under sharedLock). Frames for a new
+// version land in `staging`, and `live` is only replaced once every index
+// has arrived — so the dial never reads a half-updated list, and the
+// version reported to the Pi only ever means "complete".
+struct DialChannelList {
+  uint8_t version = 0; // 0 = nothing received since boot
+  uint8_t count = 0;
+  uint8_t ids[DIAL_MAX_CHANNELS] = {0};
+  char names[DIAL_MAX_CHANNELS][DIAL_CHANNEL_NAME_LEN + 1] = {{0}};
+};
+DialChannelList liveChannels, stagingChannels;
+uint32_t stagingReceived = 0; // bit per index of stagingChannels that's arrived
 
 // ── Dial bridge i2c1 slave callbacks — see this file's header ──────
 // Run from the Wire1 slave IRQ context, same convention dial_node.ino's
@@ -167,6 +213,9 @@ void onDialI2CReceive(int numBytes) {
   if (numBytes < DIAL_I2C_REPLY_LEN) { while (Wire1.available()) Wire1.read(); return; }
   uint8_t buf[DIAL_I2C_REPLY_LEN];
   for (uint8_t i = 0; i < DIAL_I2C_REPLY_LEN; i++) buf[i] = Wire1.read();
+  // Byte 21 only exists from dial firmware with channel support — see
+  // this file's header for why its absence must mean "plain push".
+  uint8_t channelRequest = numBytes >= DIAL_I2C_REPLY_LEN_CHANNELS ? Wire1.read() : CHANNEL_BLOCK_NOT_WANTED;
   while (Wire1.available()) Wire1.read(); // drain anything past what we expected
 
   // Bytes 8-20: the SCD41-on-the-dial-cable relay — see this file's header.
@@ -198,6 +247,8 @@ void onDialI2CReceive(int numBytes) {
   unsigned long now = millis();
   critical_section_enter_blocking(&sharedLock);
   memcpy(dialState.dialReplyBuf, buf, DIAL_I2C_REPLY_LEN);
+  dialState.channelBlockWanted = channelRequest != CHANNEL_BLOCK_NOT_WANTED;
+  dialState.requestedChannelIndex = channelRequest;
   dialState.lastDialReceivedAtMs = now;
   dialState.dialPushesReceivedTotal++;
   bool wasRelaying = dialState.relaying;
@@ -225,21 +276,37 @@ void onDialI2CReceive(int numBytes) {
 }
 
 void onDialI2CRequest() {
-  uint8_t buf[DIAL_I2C_PUSH_LEN];
+  uint8_t buf[DIAL_I2C_PUSH_LEN_CHANNELS];
   critical_section_enter_blocking(&sharedLock);
   memcpy(buf, dialState.dialPushBuf, DIAL_PUSH_LEN);
+  // The channel block, only if the dial's latest reply asked for it — see
+  // this file's header for why sending it unasked would hang this IRQ.
+  bool withChannels = dialState.channelBlockWanted;
+  if (withChannels) {
+    uint8_t* block = buf + DIAL_I2C_PUSH_LEN;
+    uint8_t index = dialState.requestedChannelIndex;
+    bool hasName = index < liveChannels.count;
+    block[0] = CHANNEL_BLOCK_MAGIC;
+    block[1] = liveChannels.version;
+    block[2] = liveChannels.count;
+    block[3] = hasName ? index : CHANNEL_BLOCK_NO_NAME;
+    block[4] = hasName ? liveChannels.ids[index] : 0;
+    memset(block + 5, 0, DIAL_CHANNEL_NAME_LEN);
+    if (hasName) memcpy(block + 5, liveChannels.names[index], strlen(liveChannels.names[index]));
+  }
   // The one i2c1-only byte beyond the RS485-mirrored payload — see
   // DIAL_I2C_PUSH_LEN's own comment. Two independent one-shot bits, each
   // consumed (read + cleared) here, on whatever cadence the dial itself
   // polls at (~20ms) — pulses, not levels, so each fires exactly once per
   // trigger rather than re-firing on every exchange until something else
   // clears it. bit0: motion wake (SIGNAL_WAKE). bit1: CMD_CHECK_OTA
-  // arrived — see that command's own header comment in rs485.js.
+  // arrived — see that command's own header comment in rs485.js. bit2 is
+  // a level, not a pulse: this firmware can send the channel block.
   bool ota = dialState.otaCheckPending;
   dialState.otaCheckPending = false;
   critical_section_exit(&sharedLock);
-  buf[DIAL_PUSH_LEN] = (signals.take(SIGNAL_WAKE) ? 0x01 : 0x00) | (ota ? 0x02 : 0x00);
-  Wire1.write(buf, DIAL_I2C_PUSH_LEN);
+  buf[DIAL_PUSH_LEN] = (signals.take(SIGNAL_WAKE) ? 0x01 : 0x00) | (ota ? 0x02 : 0x00) | PUSH_FLAG_CHANNELS_SUPPORTED;
+  Wire1.write(buf, withChannels ? DIAL_I2C_PUSH_LEN_CHANNELS : DIAL_I2C_PUSH_LEN);
 }
 
 class DialBridge : public Module {
@@ -266,14 +333,22 @@ class DialBridge : public Module {
       // asks, and reply immediately with whatever it most recently wrote —
       // same "serve the latest known value" tolerance already used for
       // BME680/SCD41 readings, not a per-poll round trip.
+      // Byte 8 (past the dial's own 8) is the channel list version held
+      // here, so the Pi knows whether to resend it — see this file's header.
       if (len == DIAL_PUSH_LEN) {
-        uint8_t reply[DIAL_REPLY_LEN];
+        uint8_t reply[DIAL_REPLY_LEN + 1];
         critical_section_enter_blocking(&sharedLock);
         memcpy(dialState.dialPushBuf, payload, DIAL_PUSH_LEN);
         memcpy(reply, dialState.dialReplyBuf, DIAL_REPLY_LEN);
+        reply[DIAL_REPLY_LEN] = liveChannels.version;
         critical_section_exit(&sharedLock);
-        sendFrame(busAddress, CMD_DIAL_STATE, reply, DIAL_REPLY_LEN);
+        sendFrame(busAddress, CMD_DIAL_STATE, reply, sizeof(reply));
       }
+      return true;
+    }
+    if (cmd == CMD_DIAL_CHANNEL) {
+      if (len >= 4) storeChannel(payload, len);
+      sendFrame(busAddress, CMD_ACK, nullptr, 0);
       return true;
     }
     if (cmd == CMD_CHECK_OTA) {
@@ -288,11 +363,41 @@ class DialBridge : public Module {
 
   void printDiagnostics() override {
     DialState s;
+    uint8_t listVersion, listCount;
     critical_section_enter_blocking(&sharedLock);
     s = dialState;
+    listVersion = liveChannels.version;
+    listCount = liveChannels.count;
     critical_section_exit(&sharedLock);
     unsigned long now = millis();
-    diagPrint("[RS485 Node] diag: dial(pushesFromEsp32=%lu lastRecvAgoMs=%lu relaying=%d relayDropouts=%lu otaCheckPending=%d)",
-      s.dialPushesReceivedTotal, s.lastDialReceivedAtMs ? now - s.lastDialReceivedAtMs : 0, s.relaying, s.relayDropouts, s.otaCheckPending);
+    diagPrint("[RS485 Node] diag: dial(pushesFromEsp32=%lu lastRecvAgoMs=%lu relaying=%d relayDropouts=%lu otaCheckPending=%d channels=%u v%u)",
+      s.dialPushesReceivedTotal, s.lastDialReceivedAtMs ? now - s.lastDialReceivedAtMs : 0, s.relaying, s.relayDropouts, s.otaCheckPending,
+      listCount, listVersion);
+  }
+
+ private:
+  // One CMD_DIAL_CHANNEL frame: [version][count][index][channelId][name...].
+  // Core 0. See DialChannelList's comment for the staging/commit rule.
+  static void storeChannel(uint8_t* payload, uint8_t len) {
+    uint8_t version = payload[0];
+    uint8_t count = payload[1] < DIAL_MAX_CHANNELS ? payload[1] : DIAL_MAX_CHANNELS;
+    uint8_t index = payload[2];
+    critical_section_enter_blocking(&sharedLock);
+    if (version != stagingChannels.version || count != stagingChannels.count) {
+      stagingChannels = DialChannelList();
+      stagingChannels.version = version;
+      stagingChannels.count = count;
+      stagingReceived = 0;
+    }
+    if (count > 0 && index < count) {
+      uint8_t nameLen = len - 4 < DIAL_CHANNEL_NAME_LEN ? len - 4 : DIAL_CHANNEL_NAME_LEN;
+      stagingChannels.ids[index] = payload[3];
+      memcpy(stagingChannels.names[index], payload + 4, nameLen);
+      stagingChannels.names[index][nameLen] = '\0';
+      stagingReceived |= 1u << index;
+    }
+    uint32_t all = count >= 32 ? 0xFFFFFFFFu : ((1u << count) - 1);
+    if ((stagingReceived & all) == all) liveChannels = stagingChannels;
+    critical_section_exit(&sharedLock);
   }
 };

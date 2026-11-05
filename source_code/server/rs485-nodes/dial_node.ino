@@ -47,9 +47,10 @@
  * A small ambient badge (see drawStatusBadge()) appears on the Clock and
  * Thermostat screens whenever faultCount or maintenanceDueCount is
  * nonzero — glanceable, never a popup/modal, never gates input. The menu
- * has 3 items (Home, Spotify Zone On/Off, Thermostat) under normal
- * conditions — the Spotify item isn't a screen, selecting it toggles the
- * zone's Spotify gate in place (see toggleSpotifyZoneLocked()) —
+ * has 3 items (Home, Spotify Channel, Thermostat) under normal
+ * conditions — Spotify Channel opens a list of every channel by name plus
+ * None, and picking one tunes this dial's sound zone to it (see
+ * showChannelsScreen()/selectChannelLocked()) —
  * a 4th item ("Status") appears ONLY while faultCount or
  * maintenanceDueCount is nonzero (see statusItemVisible()/
  * menuItemCount()), so there's nothing to check when nothing's wrong.
@@ -61,8 +62,8 @@
  * faults.js), but a "Mark Done" button lets maintenance be cleared right
  * from the dial when something's due (see maintenanceDoneBtnEventCb()) —
  * the one tapEvent this dial sends that's actually acted on server-side
- * outside of the Spotify toggle. Every existing control (rotate to adjust
- * target, the menu's Spotify Zone item) works completely unchanged
+ * outside of the Spotify channel pick. Every existing control (rotate to
+ * adjust target, the Spotify Channel screen) works completely unchanged
  * regardless of fault/maintenance state — this dial has no concept of
  * "locked out," by design, per explicit ask: it has to stay usable to
  * adjust a zone even mid-fault.
@@ -115,8 +116,10 @@
  *    original 8-byte reply below) ─────────────────────────────────────
  * Push (RP2040 write, 48B): targetF, currentF, humidity, co2, outdoorF
  * (5x float32) + flags (1B: bit0 callingHeat, bit1 callingCool, bit2
- * safetyActive, bit3 weatherStale, bit4 spotifyEnabled) + hour, minute
- * (1B each) + volumePercent, activeSource (1B each: 0=off,1=spotify,
+ * safetyActive, bit3 weatherStale, bit4 tuned to a Spotify channel) +
+ * hour, minute (1B each) + channelId (1B: this zone's Spotify channel,
+ * 0 = none — was volumePercent before zones lost volume), activeSource
+ * (1B: 0=off,1=spotify,
  * 2=override1,3=override2) + faultCount, maintenanceDueCount (1B each).
  * activeSource is that zone's own audio hardware's CURRENT
  * hardware-detected input (a separate zoneAudio node) — display-only
@@ -142,22 +145,34 @@
  * OTA_CHECK_INTERVAL_MS (6h). Exists because this board's own RS485 power
  * feed is isolated from the Pi's — it never power-cycles just because the
  * server did, so without this a fresh firmware upload could sit unnoticed
- * for hours after a restart.
+ * for hours after a restart. bit2 = the RP2040 can send the Spotify
+ * channel block below — a level, not a pulse.
+ *
+ * ── Spotify channel list (i2c1 only — see DialBridge.h's header) ────
+ * Once bit2 above is set, this board asks for one channel name per
+ * exchange: reply byte 21 = the index it wants (CHANNEL_BLOCK_NO_NAME when
+ * it's up to date), and the push grows to DIAL_I2C_PUSH_LEN_CHANNELS:
+ * bytes 49-77 = [CHANNEL_BLOCK_MAGIC][listVersion][count][index]
+ * [channelId][name 24B]. Without bit2 (older node firmware) it sends the
+ * plain 21-byte reply and reads the plain 49 bytes — the two sides must
+ * always agree on the length, see DialBridge.h for the IRQ hang a mismatch
+ * would cause on the RP2040.
  *
  * Reply (RP2040 read, 8B): mode (1B: 0=thermostat, 1=sound — always 0
  * since the Music Volume screen was removed, so this dial never reports a
  * volume change) + newTargetF (float32) + changed (1B) + tapEvent (1B) +
- * newVolumePercent (1B, just echoes the last push).
- * newTargetF/newVolumePercent are always this board's own locally-tracked
- * ABSOLUTE values (never deltas) — the push carries the current value
+ * picked channel id (1B — with tapEvent 6, else 0; was newVolumePercent).
+ * newTargetF is always this board's own locally-tracked
+ * ABSOLUTE value (never a delta) — the push carries the current value
  * down every cycle specifically so a dropped exchange can't cause drift;
  * this board just keeps incrementing its local copy from encoder turns
  * and reports where it currently sits.
  * tapEvent: 0=none, 1=wake, 2=menuSelect, 4=returnToMenu (tapped/pressed
  * on Thermostat or Status — purely local navigation, never acted on
- * server-side). 3=toggle Spotify-enabled for this dial's sound zone —
- * sent by the menu's Spotify Zone item. That's strictly a Spotify on/off gate;
- * it never touches override inputs. 5=markMaintenanceDone — the Status
+ * server-side). 6=selectChannel — the Spotify Channel screen's pick, the
+ * channel id in byte 7 (0 = none); strictly a Spotify choice, it never
+ * touches override inputs. (3 = the old Spotify on/off toggle — no longer
+ * sent.) 5=markMaintenanceDone — the Status
  * screen's "Mark Done" button (only shown while maintenanceDueCount > 0);
  * acted on server-side regardless of mode, see rs485.js's pollAllDials().
  */
@@ -199,7 +214,7 @@ const char* OTA_SERVER_HOST = "server.153home.online"; // same host the rest of 
 // the Console's firmware panel — see server/services/firmwareUpdate.js's
 // getLatestDialFirmware() for the exact naming convention this is
 // compared against.
-const char* FIRMWARE_VERSION = "1.2.2";
+const char* FIRMWARE_VERSION = "1.3.0";
 const unsigned long OTA_CHECK_INTERVAL_MS = 6UL * 60 * 60 * 1000; // every 6 hours
 const unsigned long OTA_FIRST_CHECK_DELAY_MS = 30000; // wait until well after boot — see checkForOTA()'s comment on why this blocks loop()
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 8000; // don't hang indefinitely if WiFi's unavailable
@@ -266,6 +281,17 @@ const uint8_t DIAL_I2C_PUSH_LEN = DIAL_PUSH_LEN + 1;
 // rs485_node/src/modules/DialBridge.h's own DIAL_I2C_REPLY_LEN and onDialI2CReceive() byte
 // layout exactly.
 const uint8_t DIAL_I2C_REPLY_LEN = 21;
+
+// The Spotify channel list extension — see this file's header. Must match
+// rs485_node/src/modules/DialBridge.h's constants of the same names exactly.
+const uint8_t DIAL_I2C_REPLY_LEN_CHANNELS = DIAL_I2C_REPLY_LEN + 1; // byte 21: requested index
+const uint8_t CHANNEL_BLOCK_NOT_WANTED = 0xFE;   // byte 21: send the plain 49-byte push
+const uint8_t CHANNEL_BLOCK_NO_NAME = 0xFF;      // byte 21: block wanted, no particular name
+const uint8_t CHANNEL_BLOCK_MAGIC = 0xC7;
+const uint8_t DIAL_MAX_CHANNELS = 32;
+const uint8_t DIAL_CHANNEL_NAME_LEN = 24;
+const uint8_t DIAL_I2C_PUSH_LEN_CHANNELS = DIAL_I2C_PUSH_LEN + 5 + DIAL_CHANNEL_NAME_LEN;
+const uint8_t PUSH_FLAG_CHANNELS_SUPPORTED = 0x04; // push byte 48 bit2
 
 // SCD41 — only actually read on a build where it's soldered to this
 // board's own bus (see the include above). Fixed I2C address, same chip
@@ -394,6 +420,7 @@ lv_obj_t* screenClock;
 lv_obj_t* screenMenu;
 lv_obj_t* screenThermostat;
 lv_obj_t* screenStatus;
+lv_obj_t* screenChannels;
 
 // Thermostat widgets — created ONCE (guarded by these starting
 // nullptr) and updated in place on every subsequent redraw, unlike every
@@ -427,9 +454,8 @@ struct DialState {
   // weatherStale defaulting true.
   bool humidityAvailable = false;
   uint8_t hour = 0, minute = 0;
-  uint8_t volumePercent = 0;
   uint8_t activeSource = 0;    // 0=off,1=spotify,2=override1,3=override2 — hardware-detected, read-only here
-  bool spotifyEnabled = false; // this dial's own optimistic copy — see toggleSpotifyZoneLocked()
+  uint8_t channelId = 0;       // this zone's Spotify channel, 0 = none — this dial's own optimistic copy, see selectChannelLocked()
   uint8_t faultCount = 0;
   uint8_t maintenanceDueCount = 0;
   // ── Clock/weather screen — see rs485.js's POLL_DIAL header for the exact
@@ -444,7 +470,22 @@ struct DialState {
 } state;
 
 bool pendingChange = false;   // set when the encoder has moved something since the last push
-uint8_t pendingTapEvent = 0;  // 0=none,1=wake,2=menuSelect,3=toggleSpotifyEnabled,4=returnToMenu,5=markMaintenanceDone
+uint8_t pendingTapEvent = 0;  // 0=none,1=wake,2=menuSelect,4=returnToMenu,5=markMaintenanceDone,6=selectChannel
+uint8_t pendingChannelId = 0; // the pick tapEvent 6 carries (reply byte 7)
+
+// The Spotify channel list, copied from the paired RP2040 one name per
+// i2c1 exchange — see this file's header and fetchChannelBlock(). Touched
+// in pollRp2040()'s critical section and drawn by showChannelsScreen().
+struct ChannelList {
+  uint8_t version = 0; // 0 = nothing yet
+  uint8_t count = 0;
+  uint8_t ids[DIAL_MAX_CHANNELS] = {0};
+  char names[DIAL_MAX_CHANNELS][DIAL_CHANNEL_NAME_LEN + 1] = {{0}};
+};
+ChannelList channels, channelsFetching;
+bool nodeHasChannels = false; // push byte 48 bit2 — the RP2040's firmware can send the list
+bool fetchingChannels = false;
+uint8_t fetchIndex = 0;
 
 // Set by pollRp2040() when the paired RP2040 relays a CMD_CHECK_OTA it got
 // from the Pi (see that i2c1 bit's own comment there), consumed in loop()
@@ -459,7 +500,7 @@ bool otaCheckRequested = false;
 // Real production evidence: after DIAL_SWEEP_GAP_MS (rs485.js) grew from
 // 20ms to 120ms, turning the encoder started "glitching, barely moving" —
 // a real regression, not a perception thing. applyPush() used to overwrite
-// state.targetF/volumePercent/spotifyEnabled unconditionally on every i2c1
+// state.targetF/channelId unconditionally on every i2c1
 // exchange (every ~20ms, unrelated to the RS485 rate) with whatever the
 // server most recently pushed — fine when the full round trip (edit here
 // -> reported up to the server on the NEXT RS485 poll -> applied -> the
@@ -469,7 +510,7 @@ bool otaCheckRequested = false;
 // from before this edit) reliably landed one or more times before the real
 // one did, stomping the just-turned value back — that's what "spins but
 // barely moves" looks like. lastLocalEditAtMs + the grace check in
-// applyPush() below hold off accepting a push's target/volume/spotifyEnabled
+// applyPush() below hold off accepting a push's target/channel
 // for a window comfortably longer than that round trip; a fresh edit resets
 // it, so local input keeps winning for as long as someone's actually
 // turning the knob.
@@ -499,15 +540,15 @@ unsigned long lastLocalEditAtMs = 0;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ── Screen state machine ────────────────────────────────────────────────
-enum Screen { SCREEN_IDLE, SCREEN_CLOCK, SCREEN_MENU, SCREEN_THERMOSTAT, SCREEN_STATUS };
+enum Screen { SCREEN_IDLE, SCREEN_CLOCK, SCREEN_MENU, SCREEN_THERMOSTAT, SCREEN_STATUS, SCREEN_CHANNELS };
 Screen currentScreen = SCREEN_IDLE;
-const int MENU_ITEM_CAPACITY = 4; // Home, Spotify Zone, Thermostat, Status — array size, NOT how many are currently shown
-const int MENU_SPOTIFY_INDEX = 1; // toggles in place instead of opening a screen — see toggleSpotifyZoneLocked()
+const int MENU_ITEM_CAPACITY = 4; // Home, Spotify Channel, Thermostat, Status — array size, NOT how many are currently shown
 int menuSelection = 0;         // cycled by rotating on SCREEN_MENU
+int channelSelection = 0;      // cycled by rotating on SCREEN_CHANNELS — row 0 is None, row i+1 is channels.ids[i]
 unsigned long lastInteractionAt = 0;
 
 // Status only ever shows up in the menu while there's something worth
-// looking at — under normal conditions the menu is just Home/Spotify Zone/Thermostat.
+// looking at — under normal conditions the menu is just Home/Spotify Channel/Thermostat.
 // Every place that used to treat the menu as a fixed 3 items (rotation
 // wraparound, index-to-screen mapping, rendering) now calls this instead —
 // see processEncoder(), onTap(), menuItemTapEventCb(), showMenuScreen().
@@ -521,20 +562,33 @@ int menuItemCount() {
 // onTap()'s SCREEN_MENU branch) — the last index (Status) is only ever
 // reachable while statusItemVisible() is true, since menuSelection is
 // clamped to menuItemCount()-1 everywhere it's set (see showMenuScreen()).
-// Never called for MENU_SPOTIFY_INDEX — both callers branch on it first.
 Screen screenForMenuIndex(int index) {
   if (index == 0) return SCREEN_CLOCK;      // Home
+  if (index == 1) return SCREEN_CHANNELS;   // Spotify Channel
   if (index == 2) return SCREEN_THERMOSTAT;
   return SCREEN_STATUS;
 }
 
-// The menu's Spotify Zone item. There's no Spotify screen anymore — this
-// flips the zone's Spotify gate optimistically, the menu label follows
-// ("Spotify Zone On"/"Off"), and the server applies it off tapEvent 3 (see
-// applyPush() for how that tap gets acked). Caller must hold stateMux.
-void toggleSpotifyZoneLocked() {
-  state.spotifyEnabled = !state.spotifyEnabled;
-  pendingTapEvent = 3; // toggleSpotifyEnabled
+// Rows on the Spotify Channel screen: None, then every channel.
+int channelRowCount() {
+  return 1 + channels.count;
+}
+uint8_t channelIdForRow(int row) {
+  return (row <= 0 || row > channels.count) ? 0 : channels.ids[row - 1];
+}
+// The row the zone's current channel is on — where the highlight starts.
+int rowForChannelId(uint8_t id) {
+  for (int i = 0; i < channels.count; i++) if (channels.ids[i] == id) return i + 1;
+  return 0;
+}
+
+// A Spotify Channel screen pick (0 = none). Optimistic: shown at once, and
+// the server applies it off tapEvent 6 (see applyPush() for how that tap
+// gets acked). Caller must hold stateMux.
+void selectChannelLocked(uint8_t id) {
+  state.channelId = id;
+  pendingChannelId = id;
+  pendingTapEvent = 6; // selectChannel
   lastLocalEditAtMs = millis();
 }
 
@@ -566,7 +620,7 @@ void applyPush(const uint8_t* p, uint8_t len) {
 
   // Clock/weather screen — see rs485.js's POLL_DIAL header for the byte
   // layout (bytes 27-47). Unconditional, same as everything else above —
-  // only targetF/volumePercent/spotifyEnabled below are grace-gated.
+  // only targetF/channelId below are grace-gated.
   state.weekday = p[27];
   state.month = p[28];
   state.day = p[29];
@@ -594,29 +648,23 @@ void applyPush(const uint8_t* p, uint8_t len) {
   // all — see there — only here, once there's actually been time (or,
   // for the one truly non-idempotent case, real proof) that the Pi has
   // had a chance to see it.
-  if (pendingTapEvent == 3 && (bool)(flags & 0x10) == state.spotifyEnabled) {
-    // toggleSpotifyEnabled specifically can't just wait out the grace
-    // window like everything else below — the server TOGGLES on every
-    // sighting of this tapEvent, so leaving it set for the whole window
-    // (which the Pi's 10s poll could catch more than once inside of) would
-    // flip it, then flip it back, on its own, moments after a real tap.
-    // The push already carries spotifyEnabled — once it echoes back the
-    // same value this dial itself is showing, that's direct proof the
-    // server has already applied the toggle, so it's safe to clear here
-    // immediately rather than waiting on the timer.
+  if (pendingTapEvent == 6 && p[23] == pendingChannelId) {
+    // The push carries the zone's channel — once it echoes back this
+    // dial's own pick, the server has applied it, so the tap can clear now
+    // instead of waiting out the timer below (selectChannel is idempotent,
+    // so being seen more than once in between is harmless either way).
     pendingTapEvent = 0;
   }
 
-  // targetF/volumePercent/spotifyEnabled are the fields a person can
-  // change locally (encoder turn, arc drag, the Zone On/Off button) — see
+  // targetF/channelId are the fields a person can change locally (encoder
+  // turn, arc drag, the Spotify Channel screen) — see
   // PUSH_OVERRIDE_GRACE_MS's comment for why this guard exists and what it
   // fixes. Authoritative once the grace window's passed (overwrites any
   // optimistic tap-toggle/turn that the server's since confirmed or that
   // genuinely got dropped), but never mid-edit or mid-round-trip.
   if (millis() - lastLocalEditAtMs > PUSH_OVERRIDE_GRACE_MS) {
     memcpy(&state.targetF, p + 0, 4);
-    state.volumePercent = p[23];
-    state.spotifyEnabled = flags & 0x10;
+    state.channelId = p[23];
     // Same window that allows a push to start overwriting local edits
     // again is also comfortably past due for pendingChange/any other
     // pendingTapEvent to have been relayed to the Pi at least once (its
@@ -625,8 +673,7 @@ void applyPush(const uint8_t* p, uint8_t len) {
     // never acted on server-side at all (wake/menuSelect/returnToMenu —
     // purely local navigation) or idempotent if it somehow gets seen more
     // than once (markMaintenanceDone just re-completes already-done
-    // tasks, a no-op) — toggleSpotifyEnabled is the only one that needed
-    // the special ack-based handling above instead of this.
+    // tasks, a no-op; selectChannel re-applies the same pick).
     pendingChange = false;
     pendingTapEvent = 0;
   }
@@ -636,7 +683,7 @@ void applyPush(const uint8_t* p, uint8_t len) {
 // inside the same I2C callback, so it's always ready by the time the
 // RP2040 follows up with its read (see rs485_node/src/modules/DialBridge.h's bridgeDialPoll(),
 // which writes then immediately requests).
-uint8_t replyBuffer[DIAL_I2C_REPLY_LEN];
+uint8_t replyBuffer[DIAL_I2C_REPLY_LEN_CHANNELS];
 void buildReply() {
   // Always thermostat — the Music Volume screen was the only MODE_SOUND
   // source. The Spotify toggle (tapEvent 3) is acted on regardless of mode.
@@ -644,7 +691,7 @@ void buildReply() {
   memcpy(replyBuffer + 1, &state.targetF, 4);
   replyBuffer[5] = pendingChange ? 1 : 0;
   replyBuffer[6] = pendingTapEvent;
-  replyBuffer[7] = state.volumePercent;
+  replyBuffer[7] = pendingTapEvent == 6 ? pendingChannelId : 0;
   // NOT cleared here anymore — see applyPush()'s comment. Clearing on
   // every 20ms reply made this pulse invisible to the Pi's now much
   // slower (10s) poll; both are cleared there instead, once the Pi's
@@ -658,6 +705,41 @@ void buildReply() {
   memcpy(replyBuffer + 9, &scd41TempF, 4);
   memcpy(replyBuffer + 13, &scd41Humidity, 4);
   memcpy(replyBuffer + 17, &scd41Co2, 4);
+
+  // The channel block request — see this file's header. Only once the
+  // RP2040 has said it can send one; pollRp2040() reads the longer push
+  // exactly when this asks for it.
+  replyBuffer[21] = !nodeHasChannels ? CHANNEL_BLOCK_NOT_WANTED : fetchingChannels ? fetchIndex : CHANNEL_BLOCK_NO_NAME;
+}
+
+// One channel block from the RP2040 (push bytes 49+, see this file's
+// header). A new list version starts a fresh fetch into channelsFetching,
+// one index per exchange; `channels` is only replaced once every name has
+// arrived, so the screen never shows a half-updated list. Caller holds
+// stateMux.
+void fetchChannelBlock(const uint8_t* b) {
+  if (b[0] != CHANNEL_BLOCK_MAGIC) return;
+  uint8_t version = b[1];
+  uint8_t count = b[2] < DIAL_MAX_CHANNELS ? b[2] : DIAL_MAX_CHANNELS;
+  uint8_t index = b[3];
+  if (version == channels.version) { fetchingChannels = false; return; }
+  if (!fetchingChannels || channelsFetching.version != version || channelsFetching.count != count) {
+    channelsFetching = ChannelList();
+    channelsFetching.version = version;
+    channelsFetching.count = count;
+    fetchIndex = 0;
+    fetchingChannels = true;
+  }
+  if (index == fetchIndex && index < count) {
+    channelsFetching.ids[index] = b[4];
+    memcpy(channelsFetching.names[index], b + 5, DIAL_CHANNEL_NAME_LEN);
+    channelsFetching.names[index][DIAL_CHANNEL_NAME_LEN] = '\0';
+    fetchIndex++;
+  }
+  if (fetchIndex >= count) {
+    channels = channelsFetching;
+    fetchingChannels = false;
+  }
 }
 
 // Called from loop() on its own slow interval (not every pollRp2040()
@@ -710,24 +792,30 @@ void pollRp2040() {
   if (millis() - lastRp2040PollAt < RP2040_POLL_INTERVAL_MS) return;
   lastRp2040PollAt = millis();
 
-  uint8_t replyPayload[DIAL_I2C_REPLY_LEN];
+  uint8_t replyPayload[DIAL_I2C_REPLY_LEN_CHANNELS];
   portENTER_CRITICAL(&stateMux);
   buildReply();
-  memcpy(replyPayload, replyBuffer, DIAL_I2C_REPLY_LEN);
+  memcpy(replyPayload, replyBuffer, DIAL_I2C_REPLY_LEN_CHANNELS);
   portEXIT_CRITICAL(&stateMux);
+  // Exactly what this reply asked for — see this file's header on why the
+  // two sides must always agree on the push length.
+  bool withChannels = replyPayload[21] != CHANNEL_BLOCK_NOT_WANTED;
+  uint8_t pushLen = withChannels ? DIAL_I2C_PUSH_LEN_CHANNELS : DIAL_I2C_PUSH_LEN;
 
   Wire.beginTransmission(DIAL_I2C_ADDR);
-  Wire.write(replyPayload, DIAL_I2C_REPLY_LEN);
+  Wire.write(replyPayload, DIAL_I2C_REPLY_LEN_CHANNELS); // older node firmware reads the first 21 and drops byte 21
   if (Wire.endTransmission() != 0) return; // RP2040 not reachable this cycle — try again next tick, same tolerance a dropped exchange always had
 
-  uint8_t got = Wire.requestFrom(DIAL_I2C_ADDR, DIAL_I2C_PUSH_LEN);
-  if (got < DIAL_I2C_PUSH_LEN) { while (Wire.available()) Wire.read(); return; }
+  uint8_t got = Wire.requestFrom(DIAL_I2C_ADDR, pushLen);
+  if (got < pushLen) { while (Wire.available()) Wire.read(); return; }
 
-  uint8_t pushBuf[DIAL_I2C_PUSH_LEN];
-  for (uint8_t i = 0; i < DIAL_I2C_PUSH_LEN; i++) pushBuf[i] = Wire.read();
+  uint8_t pushBuf[DIAL_I2C_PUSH_LEN_CHANNELS];
+  for (uint8_t i = 0; i < pushLen; i++) pushBuf[i] = Wire.read();
 
   portENTER_CRITICAL(&stateMux);
   applyPush(pushBuf, DIAL_PUSH_LEN); // only the first DIAL_PUSH_LEN bytes — see DIAL_I2C_PUSH_LEN's comment
+  nodeHasChannels = pushBuf[DIAL_PUSH_LEN] & PUSH_FLAG_CHANNELS_SUPPORTED;
+  if (withChannels) fetchChannelBlock(pushBuf + DIAL_I2C_PUSH_LEN);
   // The one extra i2c1-only byte — a PIR trigger on the paired RP2040.
   // Only wakes from IDLE, same as a real tap (onTap()'s own IDLE->CLOCK
   // branch) — if something's already actively being used, motion at the
@@ -826,6 +914,11 @@ void processEncoder() {
       menuSelection = (menuSelection + (delta > 0 ? 1 : -1) + count) % count;
       break;
     }
+    case SCREEN_CHANNELS: {
+      int count = channelRowCount();
+      channelSelection = (channelSelection + (delta > 0 ? 1 : -1) + count) % count;
+      break;
+    }
     case SCREEN_THERMOSTAT: {
       float next = state.targetF + delta * TARGET_STEP_F;
       state.targetF = constrain(next, TARGET_MIN_F, TARGET_MAX_F);
@@ -839,6 +932,7 @@ void processEncoder() {
 
   switch (currentScreen) {
     case SCREEN_MENU:        showMenuScreen();        break;
+    case SCREEN_CHANNELS:    showChannelsScreen();    break;
     case SCREEN_THERMOSTAT:  showThermostatScreen();  break;
     default: break;
   }
@@ -874,12 +968,14 @@ void onTap() {
     // tapping, per explicit ask.
     currentScreen = SCREEN_THERMOSTAT;
   } else if (currentScreen == SCREEN_MENU) {
-    if (menuSelection == MENU_SPOTIFY_INDEX) {
-      toggleSpotifyZoneLocked(); // stays on the menu, redrawn below with the new wording
-    } else {
-      pendingTapEvent = 2; // menuSelect
-      currentScreen = screenForMenuIndex(menuSelection);
-    }
+    pendingTapEvent = 2; // menuSelect
+    currentScreen = screenForMenuIndex(menuSelection);
+    if (currentScreen == SCREEN_CHANNELS) channelSelection = rowForChannelId(state.channelId);
+  } else if (currentScreen == SCREEN_CHANNELS) {
+    // Press = pick the highlighted row (it starts on the current channel,
+    // so a press straight away just goes back unchanged).
+    selectChannelLocked(channelIdForRow(channelSelection));
+    currentScreen = SCREEN_MENU;
   } else if (currentScreen == SCREEN_THERMOSTAT || currentScreen == SCREEN_STATUS) {
     pendingTapEvent = 4; // returnToMenu
     currentScreen = SCREEN_MENU;
@@ -889,6 +985,7 @@ void onTap() {
   switch (currentScreen) {
     case SCREEN_CLOCK:       showClockScreen();       break;
     case SCREEN_MENU:        showMenuScreen();        break;
+    case SCREEN_CHANNELS:    showChannelsScreen();    break;
     case SCREEN_THERMOSTAT:  showThermostatScreen();  break;
     case SCREEN_STATUS:      showStatusScreen();      break;
     default: break;
@@ -906,23 +1003,33 @@ void menuItemTapEventCb(lv_event_t* e) {
   lastInteractionAt = millis();
   portENTER_CRITICAL(&stateMux);
   menuSelection = index;
-  if (index == MENU_SPOTIFY_INDEX) {
-    toggleSpotifyZoneLocked();
-  } else {
-    pendingTapEvent = 2; // menuSelect
-    currentScreen = screenForMenuIndex(index);
-  }
+  pendingTapEvent = 2; // menuSelect
+  currentScreen = screenForMenuIndex(index);
+  if (currentScreen == SCREEN_CHANNELS) channelSelection = rowForChannelId(state.channelId);
   portEXIT_CRITICAL(&stateMux);
 
   switch (currentScreen) {
-    // Still on the menu after a Spotify toggle — redrawn from loop(), not
-    // here: showMenuScreen() deletes the pill whose click is being handled.
-    case SCREEN_MENU:       needsRedraw = true;     break;
+    case SCREEN_CHANNELS:   showChannelsScreen();   break;
     case SCREEN_CLOCK:      showClockScreen();      break; // Home
     case SCREEN_THERMOSTAT: showThermostatScreen(); break;
     case SCREEN_STATUS:     showStatusScreen();     break;
     default: break;
   }
+}
+
+// Tapping a row on the Spotify Channel screen picks it outright — the same
+// as rotating to it and pressing the knob. user_data is the row (0 = None).
+// Loads the menu screen, never redraws this one from inside its own row's
+// click (showChannelsScreen() would delete the row being handled).
+void channelRowTapEventCb(lv_event_t* e) {
+  int row = (int)(intptr_t)lv_event_get_user_data(e);
+  lastInteractionAt = millis();
+  portENTER_CRITICAL(&stateMux);
+  channelSelection = row;
+  selectChannelLocked(channelIdForRow(row));
+  currentScreen = SCREEN_MENU;
+  portEXIT_CRITICAL(&stateMux);
+  showMenuScreen();
 }
 
 // Fires on an actual touch-drag/click on the arc (confirmed against
@@ -984,7 +1091,7 @@ void checkEncoderButton() {
 }
 
 void checkIdleTimeout() {
-  unsigned long timeout = (currentScreen == SCREEN_MENU) ? MENU_TIMEOUT_MS : IDLE_TIMEOUT_MS;
+  unsigned long timeout = (currentScreen == SCREEN_MENU || currentScreen == SCREEN_CHANNELS) ? MENU_TIMEOUT_MS : IDLE_TIMEOUT_MS;
   if (currentScreen != SCREEN_IDLE && millis() - lastInteractionAt > timeout) {
     currentScreen = SCREEN_IDLE;
     showIdleScreen();
@@ -1017,6 +1124,8 @@ void refreshActiveScreen() {
     // (e.g. a fault clearing itself while someone's just sitting on the
     // menu) shows up live instead of only on the next navigation.
     case SCREEN_MENU:        showMenuScreen();        break;
+    // Live too — the list can finish arriving, or change, while it's open.
+    case SCREEN_CHANNELS:    showChannelsScreen();    break;
     default: break; // IDLE doesn't depend on pushed state
   }
 }
@@ -1304,12 +1413,10 @@ void showMenuScreen() {
   int count = menuItemCount();
   if (menuSelection >= count) menuSelection = count - 1; // Status can vanish out from under an existing selection
 
-  // MENU_SPOTIFY_INDEX is a toggle, not a screen — its wording IS its
-  // state (see toggleSpotifyZoneLocked()). There's no volume control on
-  // the dial anymore; the web app's Music Volume page still has one.
-  const char* labels[MENU_ITEM_CAPACITY] = {
-    "Home", state.spotifyEnabled ? "Spotify Zone On" : "Spotify Zone Off", "Thermostat", "Status",
-  };
+  // Spotify Channel opens showChannelsScreen(). There's no volume control
+  // anywhere anymore — zones pass audio through at line level, so loudness
+  // is set at the source (see server/services/sound.js's header).
+  const char* labels[MENU_ITEM_CAPACITY] = { "Home", "Spotify Channel", "Thermostat", "Status" };
   const int ySpacing = 70;
   for (int i = 0; i < count; i++) {
     bool selected = (i == menuSelection);
@@ -1325,7 +1432,7 @@ void showMenuScreen() {
     // screen, via menuItemTapEventCb — a much bigger, more forgiving hit
     // area than the label text alone would be.
     lv_obj_t* pill = lv_obj_create(screenMenu);
-    lv_obj_set_size(pill, 320, 56); // was 260 — "Spotify Zone Off" at font 28 needs the room; still inside the round face at the outermost row (±105px)
+    lv_obj_set_size(pill, 320, 56); // was 260 — "Spotify Channel" at font 28 needs the room; still inside the round face at the outermost row (±105px)
     lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(pill, COLOR_ACCENT, 0);
     lv_obj_set_style_bg_opa(pill, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
@@ -1337,7 +1444,7 @@ void showMenuScreen() {
     lv_obj_t* item = lv_label_create(screenMenu);
     lv_label_set_text(item, labels[i]);
     lv_obj_set_style_text_font(item, &lv_font_montserrat_28, 0);
-    bool spotifyOn = (i == MENU_SPOTIFY_INDEX && state.spotifyEnabled);
+    bool spotifyOn = (i == 1 && state.channelId != 0); // Spotify Channel, while this zone is tuned to one
     lv_obj_set_style_text_color(item, selected ? lv_color_white() : spotifyOn ? COLOR_SPOTIFY : COLOR_MUTED, 0);
     lv_obj_align(item, LV_ALIGN_CENTER, 0, yOffset);
     lv_obj_clear_flag(item, LV_OBJ_FLAG_CLICKABLE); // the pill behind it is the real tap target — this just avoids the label swallowing/duplicating the pill's own click
@@ -1357,6 +1464,73 @@ void showMenuScreen() {
     }
   }
   lv_scr_load(screenMenu);
+}
+
+// The Spotify Channel screen: None plus every channel by name, rotate to
+// move the highlight, press (or tap a row) to tune this dial's sound zone
+// to it. Up to CHANNEL_ROWS_VISIBLE rows at once, scrolled to keep the
+// highlight in view; the zone's current channel is green with a check.
+// Rebuilt from scratch every redraw, same as the menu.
+const int CHANNEL_ROWS_VISIBLE = 5;
+void showChannelsScreen() {
+  lv_obj_clean(screenChannels);
+  lv_obj_set_style_bg_color(screenChannels, COLOR_BG, 0);
+
+  lv_obj_t* title = lv_label_create(screenChannels);
+  lv_label_set_text(title, "Spotify Channel");
+  lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_color(title, COLOR_MUTED, 0);
+  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
+
+  // Why only None might be listed.
+  const char* note = !nodeHasChannels ? "Update this dial's node to list channels"
+    : (fetchingChannels || channels.version == 0) ? "Loading channels..."
+    : nullptr;
+  if (note) {
+    lv_obj_t* noteLabel = lv_label_create(screenChannels);
+    lv_label_set_text(noteLabel, note);
+    lv_obj_set_style_text_font(noteLabel, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(noteLabel, COLOR_MUTED, 0);
+    lv_obj_align(noteLabel, LV_ALIGN_BOTTOM_MID, 0, -40);
+  }
+
+  int count = channelRowCount();
+  if (channelSelection >= count) channelSelection = count - 1; // a channel can vanish out from under the highlight
+  int visible = count < CHANNEL_ROWS_VISIBLE ? count : CHANNEL_ROWS_VISIBLE;
+  int first = channelSelection - visible / 2;
+  if (first < 0) first = 0;
+  if (first > count - visible) first = count - visible;
+
+  const int ySpacing = 62;
+  for (int slot = 0; slot < visible; slot++) {
+    int row = first + slot;
+    bool selected = (row == channelSelection);
+    bool current = channelIdForRow(row) == state.channelId;
+    int yOffset = (int)((slot - (visible - 1) / 2.0f) * ySpacing);
+
+    lv_obj_t* pill = lv_obj_create(screenChannels);
+    lv_obj_set_size(pill, 320, 52);
+    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pill, COLOR_ACCENT, 0);
+    lv_obj_set_style_bg_opa(pill, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(pill, 0, 0);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(pill, LV_ALIGN_CENTER, 0, yOffset);
+    lv_obj_add_event_cb(pill, channelRowTapEventCb, LV_EVENT_CLICKED, (void*)(intptr_t)row);
+
+    char text[DIAL_CHANNEL_NAME_LEN + 8];
+    snprintf(text, sizeof(text), "%s%s", current ? LV_SYMBOL_OK " " : "", row == 0 ? "None" : channels.names[row - 1]);
+    lv_obj_t* label = lv_label_create(screenChannels);
+    lv_label_set_text(label, text);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(label, 290);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(label, selected ? lv_color_white() : current ? COLOR_SPOTIFY : COLOR_MUTED, 0);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, yOffset);
+    lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE); // the pill behind it is the tap target
+  }
+  lv_scr_load(screenChannels);
 }
 
 // Mirrors web/src/components/ThermoDial.jsx: a circular arc showing target
@@ -1492,14 +1666,14 @@ void showThermostatScreen() {
 // the screen (and the menu, once you back out) update instantly instead of
 // waiting for the next push; the next real POLL_DIAL push still carries
 // the authoritative count, same "optimistic, server confirms" pattern as
-// the Spotify toggle (toggleSpotifyZoneLocked()).
+// the Spotify channel pick (selectChannelLocked()).
 void maintenanceDoneBtnEventCb(lv_event_t* e) {
   lastInteractionAt = millis();
   portENTER_CRITICAL(&stateMux);
   pendingTapEvent = 5; // markMaintenanceDone
   state.maintenanceDueCount = 0;
   // Real bug fixed (2026-09-29): every sibling handler (thermostatArcEventCb,
-  // toggleSpotifyZoneLocked()) sets this; this one never did.
+  // selectChannelLocked()) sets this; this one never did.
   // Without it, applyPush()'s grace-window check saw a stale (or zero)
   // lastLocalEditAtMs and treated the edit as already-expired on the very
   // NEXT i2c1 exchange (~20ms later) — clearing pendingTapEvent back to 0
@@ -1646,8 +1820,8 @@ void touchpadReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
     data->state = LV_INDEV_STATE_REL;
     // Only fires onTap() (this file's own global raw-touch dispatcher) on
     // screens with no competing interactive LVGL widget. Thermostat
-    // has a real draggable arc; Menu items
-    // are now individually tappable too (menuItemTapEventCb); Status grows
+    // has a real draggable arc; Menu items and Spotify Channel rows
+    // are individually tappable too (menuItemTapEventCb/channelRowTapEventCb); Status grows
     // its own Mark Done button whenever maintenance is actually due — see
     // showStatusScreen() — calling onTap() on top of any of these would
     // fire its OWN generic action on every touch release (undoing a drag,
@@ -1658,7 +1832,8 @@ void touchpadReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
     // tap-to-enter-menu on Clock, tap-anywhere-to-go-back on Status) still
     // applies there.
     bool hasOwnWidgets = currentScreen == SCREEN_THERMOSTAT ||
-      currentScreen == SCREEN_MENU || (currentScreen == SCREEN_STATUS && state.maintenanceDueCount > 0);
+      currentScreen == SCREEN_MENU || currentScreen == SCREEN_CHANNELS ||
+      (currentScreen == SCREEN_STATUS && state.maintenanceDueCount > 0);
     if (touchPressed && !hasOwnWidgets) onTap();
     touchPressed = false;
   }
@@ -2020,6 +2195,7 @@ void setup() {
   screenMenu       = lv_obj_create(NULL);
   screenThermostat = lv_obj_create(NULL);
   screenStatus     = lv_obj_create(NULL);
+  screenChannels   = lv_obj_create(NULL);
   showIdleScreen();
   Serial.println("[Dial] screens created, idle shown");
 

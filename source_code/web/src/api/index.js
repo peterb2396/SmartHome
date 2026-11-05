@@ -104,9 +104,12 @@ export const getFlashStatus     = (uniqueId) => api.get(`/console/nodes/${unique
 export const restartServer      = () => api.post("/console/restart", { password: token() });
 
 // ── Sound (software scaffold — see server/services/sound.js) ───────────────
-export const getSound         = () => api.get("/sound");
-export const setSoundZone     = (id, body) => api.post(`/sound/zone/${id}`, body);
-export const toggleSoundPreset = (locationId) => api.post(`/sound/preset/${locationId}`);
+export const getSound            = () => api.get("/sound");
+export const setSoundZoneChannel = (id, channelId) => api.post(`/sound/zone/${id}`, { channelId });
+export const setSoundLocationChannel = (locationId, channelId) => api.post(`/sound/location/${locationId}`, { channelId });
+export const addSoundChannel     = (name) => api.post("/sound/channels", { name });
+export const renameSoundChannel  = (id, name) => api.patch(`/sound/channels/${id}`, { name });
+export const deleteSoundChannel  = (id) => api.delete(`/sound/channels/${id}`);
 
 // ── Finance ──────────────────────────────────────────────────────────────────
 export const getMonthlyStats  = () => api.get("/monthly-stats");

@@ -1,4 +1,5 @@
-import { FaVolumeUp, FaVolumeMute, FaSpotify, FaTv, FaBell, FaPowerOff } from "react-icons/fa";
+import { FaSpotify, FaTv, FaBell, FaPowerOff } from "react-icons/fa";
+import SpotifyChannelSelect from "./SpotifyChannelSelect";
 
 // What a zone's own audio hardware is CURRENTLY actually playing — decided
 // locally by that hardware (fixed priority: override2 > override1 >
@@ -11,14 +12,16 @@ const ACTIVE_SOURCE = {
   override2: { label: "Priority Override", icon: FaBell,     color: "var(--danger)" },
 };
 
-// The only thing this card actually controls is the Spotify-enable gate
-// and Spotify's volume for this zone — see server/services/sound.js's
-// header for the full 3-tier priority design. A TV plugged into this
-// zone's override input always works, whether or not this toggle is on.
-export default function SoundZoneCard({ zone, onVolumeChange, onEnabledChange }) {
-  const { id, label, volumePercent, spotifyEnabled, activeSource } = zone;
+// The only thing this card controls is which Spotify channel this zone is
+// tuned to (or none) — the same pick as a wall dial's Spotify Channel
+// screen. See server/services/sound.js's header for the full 3-tier
+// priority design. There's no volume: zones pass audio through at line
+// level, so it's set at the source (the Spotify app, a TV's own remote).
+// A TV plugged into this zone's override input always works, whatever
+// channel is picked here.
+export default function SoundZoneCard({ zone, channels, onChannelChange }) {
+  const { id, label, channelId, activeSource } = zone;
   const active = ACTIVE_SOURCE[activeSource] ?? ACTIVE_SOURCE.off;
-  const muted = volumePercent === 0 || activeSource === "off";
 
   return (
     <div style={{
@@ -43,52 +46,21 @@ export default function SoundZoneCard({ zone, onVolumeChange, onEnabledChange })
         </span>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-        {/* Always Spotify green, never active.color — this slider only
-            ever adjusts Spotify's own volume (see this file's header), so
-            it shouldn't borrow whatever color the CURRENTLY playing source
-            happens to be (TV blue, override red, etc.) — that made it look
-            like it was controlling whatever's actually audible right now,
-            which it never is. */}
-        {muted ? <FaVolumeMute color="var(--text-muted)" /> : <FaVolumeUp color="#1DB954" />}
-        <input
-          type="range" min={0} max={100} step={1}
-          value={volumePercent}
-          onChange={e => onVolumeChange(id, Number(e.target.value))}
-          aria-label={`${label} Spotify volume`}
-          style={{ flex: 1, accentColor: "#1DB954" }}
-        />
-        <span style={{
-          fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: "0.85rem",
-          color: "var(--text-primary)", width: 34, textAlign: "right",
-        }}>
-          {volumePercent}%
-        </span>
-      </div>
-
       <label style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "0.55rem 0.7rem", borderRadius: 10, background: "var(--bg-surface-alt)",
-        cursor: "pointer",
+        display: "flex", alignItems: "center", gap: 10,
+        padding: "0.45rem 0.6rem 0.45rem 0.7rem", borderRadius: 10, background: "var(--bg-surface-alt)",
       }}>
-        <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)" }}>
-          <FaSpotify color={spotifyEnabled ? "#1DB954" : "var(--text-muted)"} size={13} />
-          Spotify enabled
+        <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+          <FaSpotify color={channelId != null ? "#1DB954" : "var(--text-muted)"} size={13} />
+          Spotify channel
         </span>
-        <span
-          onClick={() => onEnabledChange(id, !spotifyEnabled)}
-          role="switch" aria-checked={spotifyEnabled} aria-label={`Spotify enabled in ${label}`}
-          style={{
-            width: 40, height: 22, borderRadius: 999, position: "relative", cursor: "pointer",
-            background: spotifyEnabled ? "#1DB954" : "var(--border)", transition: "background 0.2s",
-          }}
-        >
-          <span style={{
-            position: "absolute", top: 2, left: spotifyEnabled ? 20 : 2,
-            width: 18, height: 18, borderRadius: "50%", background: "white",
-            boxShadow: "0 1px 3px rgba(0,0,0,0.3)", transition: "left 0.2s",
-          }} />
-        </span>
+        <SpotifyChannelSelect
+          channels={channels}
+          value={channelId}
+          onChange={next => onChannelChange(id, next)}
+          ariaLabel={`Spotify channel for ${label}`}
+          style={{ flex: 1 }}
+        />
       </label>
     </div>
   );

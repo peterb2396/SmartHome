@@ -56,6 +56,8 @@
  *   0x04 POLL_DIAL         — dial-kind nodes only (see below), replaces POLL.
  *   0x05 POLL_ZONE_AUDIO   — zoneAudio-kind nodes only (see below), replaces POLL.
  *   0x0B POLL_LAUNDRY      — laundry-kind nodes only (see below), replaces POLL.
+ *   0x0D DIAL_CHANNEL      — hasDial nodes only: one Spotify channel's name
+ *                            for the dial's channel list (see below).
  *   0x0C DISCOVER          — broadcast. Payload: [slots 1B]. Only sent while
  *                            this side holds the bus for the whole answer
  *                            window — see discoverLoop().
@@ -120,13 +122,15 @@
  * without waiting for a new poll — 48B): [targetF f32][currentF f32]
  * [humidity f32][co2 f32][outdoorF f32][flags 1B: bit0 callingHeat, bit1
  * callingCool, bit2 safetyActive, bit3 weatherStale, bit4
- * spotifyEnabled, bit5 humidityAvailable — most zones only carry an SCD41
+ * spotifyEnabled (tuned to any Spotify channel), bit5 humidityAvailable —
+ * most zones only carry an SCD41
  * (co2 only, no BME680 — see envSensors.js's header), so the humidity
  * float is a meaningless 0.0 sentinel unless this bit says otherwise; the
  * dial must not render it as a real reading when unset][hour 1B][minute
- * 1B][volumePercent 1B][activeSource 1B:
+ * 1B][channelId 1B — the sound zone's Spotify channel, 0 = none (was
+ * volumePercent before zones lost volume control)][activeSource 1B:
  * 0=off,1=spotify,2=override1,3=override2][faultCount 1B]
- * [maintenanceDueCount 1B]. volume/spotifyEnabled come from sound.js's
+ * [maintenanceDueCount 1B]. spotifyEnabled/channelId come from sound.js's
  * persisted per-zone settings; activeSource is that zone's own audio
  * hardware's CURRENT hardware-detected input (see the zoneAudio section
  * below), relayed through here purely so the dial can display "now
@@ -156,24 +160,35 @@
  *
  * DIAL_STATE payload (dial→master reply, 8B): [mode 1B: 0=thermostat,
  * 1=sound][newTargetF f32][changed 1B][tapEvent 1B][newVolumePercent 1B].
- * Both newTargetF and newVolumePercent are the dial's own locally-tracked
- * ABSOLUTE values, never deltas — the master pushes the current value down
- * every cycle specifically so the dial always has a correct base to
- * increment from, which avoids the drift a delta-based approach would risk
- * if a frame is ever dropped. When changed=1, the master applies it
- * directly via thermostat.js's setZone() (mode=thermostat) or sound.js's
- * setZoneVolume() (mode=sound) — the exact same functions the web app's
- * own routes call, so there is one code path for "a zone's target/volume
- * changed" regardless of what changed it. This is also what makes the
+ * newTargetF is the dial's own locally-tracked ABSOLUTE value, never a
+ * delta — the master pushes the current value down every cycle
+ * specifically so the dial always has a correct base to increment from,
+ * which avoids the drift a delta-based approach would risk if a frame is
+ * ever dropped. When changed=1 with mode=thermostat, the master applies it
+ * directly via thermostat.js's setZone() — the exact same function the web
+ * app's own route calls, so there is one code path for "a zone's target
+ * changed" regardless of what changed it. mode=sound/newVolumePercent only
+ * ever came from dial firmware before 1.2.0's Music Volume screen, and are
+ * ignored: zones have no volume (see sound.js's header). Byte 7 now
+ * carries the picked channel id with tapEvent 6 (below). A node with
+ * channel-list support appends byte 8: the channelListVersion its dial
+ * cache holds (0 = nothing yet) — see pushDialChannels().
+ *
+ * DIAL_CHANNEL payload (master→hasDial node, one per channel): [listVersion
+ * 1B][count 1B][index 1B][channelId 1B][name, up to 24B ASCII] — count=0
+ * (one frame, no name) is an empty list. The node replies ACK, keeps the
+ * whole list, and only reports the new version (byte 8 above) once every
+ * index has arrived; its dial reads names from it over i2c1 (DialBridge.h). This is also what makes the
  * whole HVAC-must-work-with-no-WiFi requirement hold up: dial → this bus →
  * setZone() → tick()/relay-drive never leaves the Pi.
  *
  * tapEvent values: 0=none, 1=wake (idle→clock), 2=menuSelect, 4=returnToMenu
  * (tapped/pressed on Thermostat or Status, both purely local dial-side
- * navigation, same as wake/menuSelect — never acted on server-side). 3=
- * toggle Spotify-enabled for this dial's sound zone — acted on regardless
- * of mode (see pollAllDials()). This is strictly the same "zone on/off"
- * Spotify gate the web app's toggle is, never touches override inputs. 5=
+ * navigation, same as wake/menuSelect — never acted on server-side). 6=
+ * selectChannel — the Spotify Channel screen's pick, channel id in byte 7
+ * (0 = none) — the same setZoneChannel() the web app's dropdown calls. 3=
+ * toggle Spotify on/off, from dial firmware before channels (off -> the
+ * first channel, on -> none). Neither ever touches override inputs. 5=
  * markMaintenanceDone — the Status screen's "Mark Done" button, shown only
  * while something's actually due. Acted on regardless of `mode`, unlike
  * toggleSpotifyEnabled: completes every currently-due maintenance.js task
@@ -211,7 +226,7 @@
  * doesn't match what's actually built.
  *
  * This bus's job for these nodes is carrying spotifyEnabled/
- * announcementActive/volume down, and carrying back which input the
+ * announcementActive down, and carrying back which input the
  * hardware is currently actually playing — same "master polls, node only
  * ever replies" rule as every other node type, still folded into the
  * ordinary 10s pollAll() cycle (not the dial's fast loop) since nothing
@@ -219,8 +234,9 @@
  * already happened locally, instantly, independent of this poll, by the
  * time the poll even goes out.
  *
- * POLL_ZONE_AUDIO payload (master→zoneAudio, 2B): [flags 1B: bit0
- * spotifyEnabled, bit1 announcementActive][spotifyVolumePercent 1B].
+ * POLL_ZONE_AUDIO payload (master→zoneAudio, 1B): [flags 1B: bit0
+ * spotifyEnabled, bit1 announcementActive]. No volume — loudness is set at
+ * the source (see sound.js's header).
  *
  * ZONE_AUDIO_STATE payload (zoneAudio→master reply, 1B): [activeSource 1B:
  * 0=off,1=spotify,2=override1,3=override2 — override2 here means "the
@@ -329,7 +345,7 @@ const { sendPush } = require('./mail');
 const SYNC = 0xaa;
 const CMD = {
   POLL: 0x01, ASSIGN: 0x02, SET_RELAY: 0x03, POLL_DIAL: 0x04, POLL_ZONE_AUDIO: 0x05,
-  FW_BEGIN: 0x06, FW_CHUNK: 0x07, FW_END: 0x08, GET_LOG: 0x09, CHECK_OTA: 0x0A, POLL_LAUNDRY: 0x0B, DISCOVER: 0x0C,
+  FW_BEGIN: 0x06, FW_CHUNK: 0x07, FW_END: 0x08, GET_LOG: 0x09, CHECK_OTA: 0x0A, POLL_LAUNDRY: 0x0B, DISCOVER: 0x0C, DIAL_CHANNEL: 0x0D,
   ANNOUNCE: 0x81, REPORT: 0x82, ACK: 0x83, DIAL_STATE: 0x84, ZONE_AUDIO_STATE: 0x85,
   FW_ACK: 0x86, LOG_LINE: 0x87, LAUNDRY_STATE: 0x88,
 };
@@ -477,7 +493,7 @@ const DIAL_POLL_RESPONSE_TIMEOUT_MS = 200;
 // change one, change both.
 const DIAL_SWEEP_GAP_MS = POLL_INTERVAL_MS;
 const DIAL_MODE = { thermostat: 0, sound: 1 };
-const DIAL_TAP_EVENT = { none: 0, wake: 1, menuSelect: 2, toggleSpotifyEnabled: 3, returnToMenu: 4, markMaintenanceDone: 5 };
+const DIAL_TAP_EVENT = { none: 0, wake: 1, menuSelect: 2, toggleSpotifyEnabled: 3, returnToMenu: 4, markMaintenanceDone: 5, selectChannel: 6 };
 // tapEvent values other than toggleSpotifyEnabled/markMaintenanceDone are
 // parsed but not acted on server-side — menu/mode navigation is entirely
 // local to the dial's own UI state machine. Reserved protocol surface,
@@ -557,6 +573,7 @@ let pendingReportResolvers = new Map(); // address -> resolve fn, for the curren
 let pendingDialResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL_DIAL
 let pendingZoneAudioResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL_ZONE_AUDIO
 let pendingLaundryResolvers = new Map(); // address -> resolve fn, for the current in-flight POLL_LAUNDRY
+let pendingAckResolvers = new Map(); // address -> resolve fn, for the current in-flight DIAL_CHANNEL
 let pendingFwResolvers = new Map(); // address -> resolve fn, for the current in-flight FW_BEGIN/CHUNK/END
 let pendingLogResolvers = new Map(); // address -> resolve fn, for the current in-flight GET_LOG
 
@@ -1008,8 +1025,17 @@ function handleFrame(addr, cmd, payload) {
       changed: !!payload[5],
       tapEvent: payload[6],
       newVolumePercent: payload[7],
+      selectedChannelId: payload[7], // what byte 7 means with tapEvent 6
+      // null from node firmware without channel-list support — see pushDialChannels()
+      channelListVersion: payload.length >= 9 ? payload[8] : null,
     });
     pendingDialResolvers.delete(addr);
+    return;
+  }
+  if (cmd === CMD.ACK) {
+    // Only DIAL_CHANNEL waits on an ACK; CHECK_OTA's is deliberately ignored.
+    const resolve = pendingAckResolvers.get(addr);
+    if (resolve) { resolve(true); pendingAckResolvers.delete(addr); }
     return;
   }
   if (cmd === CMD.ZONE_AUDIO_STATE) {
@@ -1191,9 +1217,8 @@ async function pollZoneAudioNode(address, zoneId) {
   const release = await acquireBusLock();
   return new Promise((resolve) => {
     const label = `addr=${address} soundZone=${zoneId}`;
-    const { spotifyEnabled, announcementActive, volumePercent } = soundSvc.getZoneAudioPush(zoneId);
-    const flags = (spotifyEnabled ? 1 : 0) | (announcementActive ? 2 : 0);
-    const push = Buffer.from([flags, volumePercent]);
+    const { spotifyEnabled, announcementActive } = soundSvc.getZoneAudioPush(zoneId);
+    const push = Buffer.from([(spotifyEnabled ? 1 : 0) | (announcementActive ? 2 : 0)]);
     const frame = buildFrame(address, CMD.POLL_ZONE_AUDIO, push);
     const timeout = setTimeout(() => {
       pendingZoneAudioResolvers.delete(address);
@@ -1510,12 +1535,12 @@ function buildDialPushPayload(zone, outdoor, soundZone, now, faultCount, mainten
   // sentinel float and render as a false "0% RH" danger reading forever.
   const flags = (zone?.calling ? 1 : 0) | (zone?.coolCalling ? 2 : 0) |
     (zone && zone.safety !== 'normal' ? 4 : 0) | (outdoor?.stale ? 8 : 0) |
-    (soundZone?.spotifyEnabled ? 16 : 0) |
+    (soundZone?.channelId != null ? 16 : 0) |
     (zone?.environment?.humidity?.value != null ? 32 : 0);
   buf.writeUInt8(flags, 20);
   buf.writeUInt8(now.getHours(), 21);
   buf.writeUInt8(now.getMinutes(), 22);
-  buf.writeUInt8(soundZone?.volumePercent ?? 0, 23);
+  buf.writeUInt8(soundZone?.channelId ?? 0, 23); // Spotify channel id, 0 = none — was volumePercent before zones lost volume (see this file's header)
   // Hardware-detected, relayed for display only — see this file's header.
   buf.writeUInt8(SOUND_SOURCE_BYTE[soundZone?.activeSource] ?? 0, 24);
   // Purely a glanceable count for an ambient badge — the dial never shows
@@ -1569,6 +1594,31 @@ function buildDialPushPayload(zone, outdoor, soundZone, now, faultCount, mainten
 // array) and re-calls it fresh every sweep — same reasoning as pollAll()
 // above, so a dial added/removed via the Console mid-run is picked up on
 // the very next sweep instead of needing a restart.
+// One DIAL_CHANNEL frame per channel (see this file's header), each waiting
+// on the node's ACK under the bus lock like any other exchange. Stops at
+// the first miss: the node only reports a version once it has every index,
+// so the next sweep just sends the whole list again.
+const DIAL_CHANNEL_NAME_MAX = 24; // matches sound.js's MAX_CHANNEL_NAME_LEN and DialBridge.h's cache
+async function pushDialChannels(node) {
+  const soundSvc = require('./sound');
+  const version = soundSvc.getChannelListVersion();
+  const channels = soundSvc.getChannels();
+  const frames = channels.length === 0
+    ? [Buffer.from([version, 0, 0, 0])]
+    : channels.map((c, i) => Buffer.concat([Buffer.from([version, channels.length, i, c.id]), Buffer.from(c.name.slice(0, DIAL_CHANNEL_NAME_MAX), 'latin1')]));
+  for (const payload of frames) {
+    const release = await acquireBusLock();
+    const acked = await new Promise((resolve) => {
+      const timeout = setTimeout(() => { pendingAckResolvers.delete(node.busAddress); resolve(false); }, DIAL_POLL_RESPONSE_TIMEOUT_MS);
+      pendingAckResolvers.set(node.busAddress, () => { clearTimeout(timeout); resolve(true); });
+      writeFrame(buildFrame(node.busAddress, CMD.DIAL_CHANNEL, payload));
+    });
+    release();
+    if (!acked) return;
+  }
+  console.log(`[RS485] Sent ${channels.length} Spotify channel name(s) (list v${version}) to dial addr=${node.busAddress}.`);
+}
+
 let dialSweepTimer = null;
 async function pollAllDials(getConfiguredNodes) {
   // A dial may drive a thermostat zone, a sound zone, or both — the two
@@ -1665,17 +1715,31 @@ async function pollAllDials(getConfiguredNodes) {
     });
     if (!reply) continue;
 
-    // Strictly the Spotify-enable gate — see sound.js's header. Checked
-    // independent of `changed`, which is only about the volume value. Not
-    // gated on mode: dial firmware 1.2.0+ sends it from the menu's Spotify
-    // Zone item (no Sound screen anymore), which reports mode=thermostat.
+    // The Spotify Channel screen's pick — the same setZoneChannel() the web
+    // app's dropdown calls. Idempotent, so the dial holding tapEvent 6 for a
+    // few polls (until the push echoes the pick back) is harmless. Checked
+    // independent of `changed`, which is only about the target.
+    if (reply.tapEvent === DIAL_TAP_EVENT.selectChannel && node.soundZoneId) {
+      try {
+        await soundSvc.setZoneChannel(node.soundZoneId, reply.selectedChannelId || null);
+      } catch (err) {
+        console.warn(`[RS485] Dial ${node.uniqueId} channel pick rejected:`, err.message);
+      }
+    }
+    // Dial firmware before channels (1.2.0-1.2.2) only had "Spotify Zone
+    // on/off" — see sound.js's toggleZoneSpotify().
     if (reply.tapEvent === DIAL_TAP_EVENT.toggleSpotifyEnabled && node.soundZoneId) {
       try {
-        const current = soundSvc.getState().zones.find(z => z.id === node.soundZoneId);
-        await soundSvc.setZoneEnabled(node.soundZoneId, !current?.spotifyEnabled);
+        await soundSvc.toggleZoneSpotify(node.soundZoneId);
       } catch (err) {
         console.warn(`[RS485] Dial ${node.uniqueId} enable-toggle rejected:`, err.message);
       }
+    }
+
+    // The node's cached channel list is out of date (or empty since boot) —
+    // send it the current one. null = node firmware without support.
+    if (reply.channelListVersion != null && reply.channelListVersion !== soundSvc.getChannelListVersion()) {
+      await pushDialChannels(node);
     }
 
     // The Status screen's "Mark Done" button — independent of `mode` (it's
@@ -1701,8 +1765,10 @@ async function pollAllDials(getConfiguredNodes) {
     // not a per-tick spam risk, just invisible today because there was
     // previously no success-path logging here at all, only a rejection
     // warning on failure.
-    console.log(`[RS485] Dial ${node.uniqueId} reports changed: mode=${reply.mode} newTargetF=${reply.newTargetF} newVolumePercent=${reply.newVolumePercent}`);
+    console.log(`[RS485] Dial ${node.uniqueId} reports changed: mode=${reply.mode} newTargetF=${reply.newTargetF}`);
     try {
+      // mode=sound (a volume change) only comes from dial firmware older
+      // than 1.2.0 and is ignored — zones have no volume (sound.js's header).
       if (reply.mode === DIAL_MODE.thermostat && node.zoneId) {
         // Always thermostat.js — it's the single source of truth for a
         // zone's target/schedule/on/manualHeat regardless of which plant is
@@ -1712,9 +1778,6 @@ async function pollAllDials(getConfiguredNodes) {
         // own copy).
         await thermostatSvc.setZone(node.zoneId, { target: reply.newTargetF });
         console.log(`[RS485] Applied dial target=${reply.newTargetF}\xB0F to zone=${node.zoneId}`);
-      } else if (reply.mode === DIAL_MODE.sound && node.soundZoneId) {
-        await soundSvc.setZoneVolume(node.soundZoneId, reply.newVolumePercent);
-        console.log(`[RS485] Applied dial volume=${reply.newVolumePercent}% to soundZone=${node.soundZoneId}`);
       }
     } catch (err) {
       console.warn(`[RS485] Dial ${node.uniqueId} change rejected:`, err.message);
