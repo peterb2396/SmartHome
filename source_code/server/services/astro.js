@@ -50,6 +50,39 @@ function isAfterSunset() {
   return !moment().isBetween(morningLight, eveningDark);
 }
 
+// ── Sunrise/sunset for any date, computed locally ─────────────────────────────
+// The fetch above only covers today, in mutable module state. Schedules
+// (plugSchedules.js) need any date and must work with the API down, so
+// this is the standard almanac algorithm (USNO "Almanac for Computers",
+// official zenith 90°50′) for this house's LAT/LNG — within a minute or so
+// of sunrise-sunset.org. Returns local moments on `date`'s calendar day.
+const RAD = Math.PI / 180;
+const SUN_ZENITH = 90.833;
+const mod = (x, m) => ((x % m) + m) % m;
+
+function sunEvent(day, rising) {
+  const lngHour = LNG / 15;
+  const t = day.dayOfYear() + ((rising ? 6 : 18) - lngHour) / 24;
+  const M = 0.9856 * t - 3.289; // mean anomaly
+  const L = mod(M + 1.916 * Math.sin(M * RAD) + 0.020 * Math.sin(2 * M * RAD) + 282.634, 360); // true longitude
+  let RA = mod(Math.atan(0.91764 * Math.tan(L * RAD)) / RAD, 360);
+  RA = (RA + Math.floor(L / 90) * 90 - Math.floor(RA / 90) * 90) / 15; // into L's quadrant, in hours
+  const sinDec = 0.39782 * Math.sin(L * RAD);
+  const cosDec = Math.cos(Math.asin(sinDec));
+  const cosH = (Math.cos(SUN_ZENITH * RAD) - sinDec * Math.sin(LAT * RAD)) / (cosDec * Math.cos(LAT * RAD));
+  const H = (rising ? 360 - Math.acos(cosH) / RAD : Math.acos(cosH) / RAD) / 15; // |cosH| > 1 only past the Arctic Circle
+  const ut = mod(H + RA - 0.06571 * t - 6.622 - lngHour, 24);
+  const event = moment.utc([day.year(), day.month(), day.date()]).add(ut * 3600000, 'ms').local();
+  // `ut` wraps at 24h — a summer sunset after 8 PM EDT is past midnight
+  // UTC and lands on the previous local day; move it back onto `day`.
+  return event.add(day.diff(moment(event).startOf('day'), 'days'), 'days');
+}
+
+function sunTimes(date = new Date()) {
+  const day = moment(date).startOf('day');
+  return { sunrise: sunEvent(day, true), sunset: sunEvent(day, false) };
+}
+
 // ── Weather helper ──────────────────────────────────────────────────────────────
 /**
  * Fetch the hourly forecast starting the given date.
@@ -314,6 +347,6 @@ async function init() {
 }
 
 module.exports = {
-  init, fetchAstroData, isAfterSunset, getTempFAt7am, getHourlyForecast,
+  init, fetchAstroData, isAfterSunset, sunTimes, getTempFAt7am, getHourlyForecast,
   getCachedOutdoorConditions, LAT, LNG, TZ,
 };

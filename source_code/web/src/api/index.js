@@ -19,6 +19,12 @@ export const listDevices    = () => api.get("/list-devices");
 export const controlLights  = (devices, on, level) =>
   api.post("/lights", { devices, on, level, password: token() });
 
+// Smart plug schedules — run on the Pi, see server/services/plugSchedules.js.
+// Same password as /lights: a schedule switches the plug just like a tap.
+export const getPlugSchedules = () => api.get("/plug-schedules");
+export const setPlugSchedule  = (deviceId, label, rules) =>
+  api.post(`/plug-schedules/${deviceId}`, { label, rules, password: token() });
+
 // ── Lutron Caseta (local, no SmartThings — actual light/fan switches) ───────
 export const getLutronDevices   = () => api.get("/lutron/devices");
 export const upsertLutronDevice = (device) => api.post("/lutron/devices", device);

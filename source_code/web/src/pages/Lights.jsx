@@ -1,10 +1,13 @@
 import { useState, useEffect } from "react";
-import { FaLightbulb, FaTv, FaPlug, FaPowerOff } from "react-icons/fa";
+import { FaLightbulb, FaTv, FaPlug } from "react-icons/fa";
 import { useDevices }  from "../hooks/useDevices";
 import { useSettings } from "../hooks/useSettings";
+import { usePlugSchedules } from "../hooks/usePlugSchedules";
 import { formatOperatingState, recordLightUsage } from "../utils";
 import LightCard            from "../components/LightCard";
 import LightSettingsModal   from "../components/LightSettingsModal";
+import PlugCard             from "../components/PlugCard";
+import PlugScheduleModal    from "../components/PlugScheduleModal";
 import SectionHeader        from "../components/SectionHeader";
 import Spinner              from "../components/Spinner";
 import PageHeader           from "../components/PageHeader";
@@ -18,12 +21,14 @@ import { CONTAINER_WIDE, GRID_COMPACT, GRID_WIDE, pageContainerStyle } from "../
 export default function Lights() {
   const { devices, loading, setDeviceState, previewLevel } = useDevices();
   const { settings, users, updateSetting } = useSettings();
+  const { schedules, saveSchedule } = usePlugSchedules();
 
   const [showLights,     setShowLights]     = useState(true);
   const [showAppliances, setShowAppliances] = useState(true);
   const [showPlugs,      setShowPlugs]      = useState(false);
   const [expandedRooms,  setExpandedRooms]  = useState({});
   const [modalDevice,    setModalDevice]    = useState(null);
+  const [schedulePlug,   setSchedulePlug]   = useState(null);
   const [initedSettings, setInitedSettings] = useState(false);
 
   // Seed settings.lights once
@@ -183,51 +188,28 @@ export default function Lights() {
 
       {showPlugs && (
         <div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fill, minmax(${GRID_COMPACT}px, 1fr))`, gap: "1rem", marginBottom: "1.5rem" }}>
-          {plugsDevices.map(d => {
-            const main      = d.status?.components?.main || {};
-            const isOn      = main.switch?.switch?.value === "on";
-            const isOffline = main.healthCheck?.["DeviceWatch-DeviceStatus"]?.value === "offline";
-            return (
-              <div key={d.deviceId} style={{
-                background: isOn ? "linear-gradient(135deg, var(--tint-info), var(--bg-card))" : "var(--bg-card)",
-                borderRadius: 14, border: `1px solid ${isOn ? "#bfdbfe" : "var(--border)"}`,
-                boxShadow: "0 1px 3px rgba(0,0,0,0.07)", padding: "1.25rem",
-                opacity: isOffline ? 0.55 : 1, display: "flex", alignItems: "center",
-                justifyContent: "space-between",
-              }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-                  <div style={{
-                    width: 44, height: 44, borderRadius: 10, display: "flex",
-                    alignItems: "center", justifyContent: "center", fontSize: "1.1rem",
-                    background: isOn ? "var(--accent)" : "var(--bg-surface-alt)", color: isOn ? "white" : "#9ca3af",
-                    boxShadow: isOn ? "0 6px 16px rgba(59,130,246,0.3)" : "none",
-                  }}>
-                    <FaPlug />
-                  </div>
-                  <div>
-                    <p style={{ fontWeight: 600, color: "var(--text-primary)", margin: 0, fontSize: "0.9rem" }}>{d.label}</p>
-                    <p style={{ color: "var(--text-muted)", fontSize: "0.78rem", margin: 0 }}>
-                      {isOffline ? "Offline" : isOn ? "Active" : "Inactive"}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  disabled={isOffline}
-                  onClick={() => setDeviceState(d.deviceId, !isOn, null)}
-                  style={{
-                    width: 42, height: 42, borderRadius: 10, border: "none",
-                    cursor: isOffline ? "not-allowed" : "pointer",
-                    background: isOn ? "var(--success)" : "var(--danger)", color: "white",
-                    display: "flex", alignItems: "center", justifyContent: "center",
-                    boxShadow: `0 4px 12px ${isOn ? "rgba(16,185,129,0.3)" : "rgba(239,68,68,0.3)"}`,
-                    transition: "all 0.2s",
-                  }}>
-                  <FaPowerOff />
-                </button>
-              </div>
-            );
-          })}
+          {plugsDevices.map(d => (
+            <PlugCard
+              key={d.deviceId} device={d}
+              schedule={schedules ? schedules.plugs[d.deviceId] ?? null : undefined}
+              onToggle={(id, on) => setDeviceState(id, on, null)}
+              onEditSchedule={schedules ? setSchedulePlug : null}
+            />
+          ))}
         </div>
+      )}
+
+      {/* Smart plug schedule editor */}
+      {schedulePlug && schedules && (
+        <PlugScheduleModal
+          device={schedulePlug}
+          schedule={schedules.plugs[schedulePlug.deviceId]}
+          sunrise={schedules.sunrise}
+          sunset={schedules.sunset}
+          maxRules={schedules.limits.maxRules}
+          onClose={() => setSchedulePlug(null)}
+          onSave={saveSchedule}
+        />
       )}
 
       {/* Light settings modal */}
