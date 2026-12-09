@@ -7,6 +7,7 @@ const settings = require('../services/settings');
 const gpio     = require('../services/gpio');
 const cameraSvc = require('../services/camera');
 const thermostat = require('../services/thermostat');
+const staticPressure = require('../services/staticPressure');
 const maintenance = require('../services/maintenance');
 const logStream = require('../services/logStream');
 const rs485 = require('../services/rs485');
@@ -47,6 +48,7 @@ logStream.install();
   await astro.init();
   gpio.init();
   await thermostat.init();
+  staticPressure.init(); // duct pressure sensors + fan-step autopilot + filter gauge
 
   maintenance.init();
   await sound.init();

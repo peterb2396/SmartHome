@@ -44,11 +44,13 @@
  *                         order matches the physical board left-to-right:
  *                         Primary Suite open/close, Upstairs open/close,
  *                         Downstairs open/close, Office open/close.
- *   AIR_HANDLER_BOARD (0x21)  7 of 8 terminal positions used, one per 24V
+ *   AIR_HANDLER_BOARD (0x21)  All 8 terminal positions used, one per 24V
  *                         control wire, in the order they run left-to-right
  *                         off the terminal strip: red(R) orange(B)
  *                         yellow(Y1) green(G) blue(Y2) brown(W1) black(W2) —
- *                         CH8 is spare, and C is deliberately not run at all
+ *                         CH8 is DH_CUT, the static-pressure autopilot's
+ *                         Low-step relay (see staticPressure.js), and C is
+ *                         deliberately not run at all
  *                         (it's not required for any call to work — see the
  *                         wiring guide). This intentionally departs from the
  *                         ACiQ AHD's own wire-color convention (which uses
@@ -93,7 +95,9 @@
  *                         through to whichever call wire needs it. So R
  *                         lands on the CH1 terminal purely as a junction
  *                         point, physically jumpered (plain wire, no relay)
- *                         to the COM terminal of the 6 switching relays.
+ *                         to the COM terminal of the switching relays —
+ *                         except Y2 (CH5) and DH_CUT (CH8), whose COMs are
+ *                         fed from Y1 instead (see staticPressure.js).
  *                         Nothing in code ever touches R's channel — see
  *                         AH_CH's comment.
  *
@@ -141,6 +145,7 @@ const { applyMinRunTime } = require('./shortCycle');
 const { readEnvironment: readEnv, updateEnvironmentAlerts: updateEnvAlerts } = require('./envSensors');
 const { sendPush } = require('./mail');
 const zoneHistory = require('./zoneHistory');
+const staticPressure = require('./staticPressure');
 
 const CRON_OPTS = { scheduled: true, timezone: astro.TZ };
 // 3°F total swing (±1.5 around target) — widened from 0.5 per explicit
@@ -200,12 +205,16 @@ const MIN_DAMPER_MOVE_PERCENT = 3;
 // (terminal 0) is deliberately absent from this map — it's never switched,
 // just physically jumpered on the terminal block (see the header comment
 // above) — so there's nothing for code to reference for it. C isn't run at
-// all in this build (not required for any call — see the wiring guide), and
-// terminal 7 (CH8) is a genuine spare, also unreferenced. B is confirmed
+// all in this build (not required for any call — see the wiring guide).
+// Terminal 7 (CH8) is DH_CUT, the static-pressure autopilot's Low-step relay
+// (see staticPressure.js's header for its wiring): its COM is fed from Y1's
+// NO, its NC feeds the AHU's DH terminal AND the Y2 relay's COM (R jumper
+// removed from CH5 for this). Energized = DH loses 24V = Low step, and Y2
+// physically can't be energized at the same time. B is confirmed
 // (against the AHU's own 24V Signal Chart) to be energized DURING heat-pump
 // heating — not during cooling like a generic "O" terminal would be — see
 // driveAirHandler()'s reversing-valve logic.
-const AH_CH = { B: 1, Y1: 2, G: 3, Y2: 4, W1: 5, W2: 6 };
+const AH_CH = { B: 1, Y1: 2, G: 3, Y2: 4, W1: 5, W2: 6, DH_CUT: 7 };
 
 // Short-cycle protection + sequencing timing for the compressor.
 const MIN_COMPRESSOR_ON_MS = 5 * 60 * 1000;
@@ -349,6 +358,10 @@ const fanState = { on: false, purgeUntil: 0 };
 // electric elements (matches original behavior, resistive heat has none
 // of a compressor's cycling concerns).
 const electricState = { on: false, onAt: 0 };
+// Last time any damper started or finished a move — the static-pressure
+// autopilot doesn't judge duct pressure until dampers have been still for a
+// minute (see staticPressure.js).
+let lastDamperActivityMs = 0;
 
 // ── Settings helpers ─────────────────────────────────────────────────────────
 function getSettings() {
@@ -656,6 +669,22 @@ async function tick() {
     driveDamper(zone, rt, wantOpen, zs.balancePercent ?? 100);
   }
 
+  // What the static-pressure autopilot needs to know about the zones this
+  // tick — which are calling, where each damper is, whether any is moving.
+  staticPressure.setHvacContext({
+    zones: ZONES.map(z => {
+      const rt = runtime[z.id];
+      return {
+        id: z.id, label: z.label,
+        calling: rt.calling || rt.coolCalling,
+        damperPercent: rt.damperPercent, damperMoving: rt.damperMoving,
+        balancePercent: settings.zones[z.id].balancePercent ?? 100,
+      };
+    }),
+    dampersBusy: ZONES.some(z => runtime[z.id].damperMoving),
+    lastDamperActivityMs,
+  });
+
   driveAirHandler(settings, activeSource, anyCooling, anyHeatCalling, Date.now());
 
   // Logged from getState()'s own output, not any of tick()'s local
@@ -694,24 +723,39 @@ function driveDamper(zone, rt, wantOpen, targetPercent) {
   i2cRelay.setChannel(DAMPER_BOARD, otherCh, false); // hard interlock — never both relays energized at once
   i2cRelay.setChannel(DAMPER_BOARD, ch, true);
   rt.damperMoving = opening ? 'opening' : 'closing';
+  lastDamperActivityMs = Date.now();
   console.log(`[Thermostat] ${zone.label} damper ${rt.damperMoving} ${rt.damperPercent}% -> ${desired}% (${(durationMs / 1000).toFixed(1)}s pulse)`);
 
   setTimeout(() => {
     i2cRelay.setChannel(DAMPER_BOARD, ch, false);
     rt.damperPercent = desired;
     rt.damperMoving = null;
+    lastDamperActivityMs = Date.now();
     console.log(`[Thermostat] ${zone.label} damper now ${desired}%`);
   }, durationMs);
 }
 
-// Drives Y1 immediately, then escalates to Y2 only once Y1 has been
-// running continuously for COMPRESSOR_STAGE2_DELAY_MS (see that constant's
-// comment) — real 2-stage timing, not just mirroring. Y2 always drops the
-// instant Y1 does, since there's no reason to hold stage 2 alone.
+// Drives Y1 immediately. Y2 (Turbo) and DH_CUT (Low) come from the
+// static-pressure autopilot (staticPressure.js): with its mode 'off' that's
+// exactly the original behavior — Y2 joins once Y1 has run for
+// COMPRESSOR_STAGE2_DELAY_MS, DH_CUT never energizes. In 'auto' cooling the
+// step comes from live duct pressure instead; in heat-pump heating the timer
+// still decides when Y2 is wanted and the autopilot decides whether the
+// ducts can take it. Y2 always drops the instant Y1 does.
+//
+// Write order matters: Y2 drops before DH_CUT can energize, and DH_CUT is
+// released before Y2 can energize, so "Y2 with DH cut" is never commanded
+// even for one write (the CH8 wiring blocks it electrically as well). DH_CUT
+// is set before Y1 on a call start, so a Low start never flashes Medium.
 function setCompressorChannels(on, now) {
+  const timerStage2 = on && (now - compressorState.lastOnAt >= COMPRESSOR_STAGE2_DELAY_MS);
+  const { y2, dhCut } = staticPressure.resolveOutputs({
+    compressorOn: on, heating: reversingValveHeating, timerStage2, now,
+  });
+  if (!y2) i2cRelay.setChannel(AIR_HANDLER_BOARD, AH_CH.Y2, false);
+  i2cRelay.setChannel(AIR_HANDLER_BOARD, AH_CH.DH_CUT, on && dhCut);
   i2cRelay.setChannel(AIR_HANDLER_BOARD, AH_CH.Y1, on);
-  const stage2On = on && (now - compressorState.lastOnAt >= COMPRESSOR_STAGE2_DELAY_MS);
-  i2cRelay.setChannel(AIR_HANDLER_BOARD, AH_CH.Y2, stage2On);
+  if (y2 && on) i2cRelay.setChannel(AIR_HANDLER_BOARD, AH_CH.Y2, true);
 }
 
 // Same staged-escalation idea for the two electric aux-heat elements — W1

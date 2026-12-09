@@ -22,6 +22,17 @@
  *                                     window capped to 7 days back, matching the TTL that
  *                                     actually bounds how much history exists at all
  *
+ * GET  /thermostat/static-pressure — duct static pressure, fan step, filter gauge
+ *                                     (staticPressure.js)
+ * GET  /thermostat/static-pressure/history — daily filter % / max TESP / minutes per step
+ * POST /thermostat/static-pressure/settings — { mode?, manualStep?, ch23?, maxTespIn?,
+ *                                     filterChangeRatio?, invert?: { tesp?, filter? },
+ *                                     password } — restricted like balance below
+ * POST /thermostat/static-pressure/baseline — { value?, password } capture the
+ *                                     all-zones-on-Turbo duct static now (no value), or
+ *                                     set it by hand — restricted
+ * POST /thermostat/static-pressure/new-filter — {} anyone: resets the filter gauge
+ *
  * GET  /thermostat/boiler          — the separate gas boiler's state — a
  *                                     distinct hydronic plant, but as of a
  *                                     real re-piping of its plumbing it now
@@ -59,6 +70,7 @@ const router = require('express').Router();
 const thermostatSvc = require('../services/thermostat');
 const boilerSvc = require('../services/boiler');
 const zoneHistorySvc = require('../services/zoneHistory');
+const staticPressureSvc = require('../services/staticPressure');
 const User = require('../db/userModel');
 
 const MAX_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // matches zoneHistory.js's own TTL — nothing older ever exists to return anyway
@@ -183,6 +195,52 @@ router.post('/thermostat/availability', async (req, res) => {
     }
     await thermostatSvc.setAvailability(source, available);
     res.json({ ok: true, state: thermostatSvc.getState() });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+// ── Static pressure autopilot + filter gauge (see staticPressure.js) ───────
+// Fan-step mode, Channel 23 and the baseline change how hard the blower
+// pushes, so they get the same one-person restriction as damper balance.
+// "New filter installed" is open to anyone who swaps the filter.
+router.get('/thermostat/static-pressure', (req, res) => {
+  res.json(staticPressureSvc.getState());
+});
+
+router.get('/thermostat/static-pressure/history', (req, res) => {
+  res.json({ ok: true, days: staticPressureSvc.getHistory() });
+});
+
+router.post('/thermostat/static-pressure/settings', async (req, res) => {
+  if (!await isAuthorizedUser(req.body.password)) {
+    return res.status(403).json({ ok: false, error: 'Only pete.buo@gmail.com can change fan-step settings.' });
+  }
+  try {
+    const { mode, manualStep, ch23, maxTespIn, filterChangeRatio, invert } = req.body;
+    await staticPressureSvc.setOptions({ mode, manualStep, ch23, maxTespIn, filterChangeRatio, invert });
+    res.json({ ok: true, state: staticPressureSvc.getState() });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+router.post('/thermostat/static-pressure/baseline', async (req, res) => {
+  if (!await isAuthorizedUser(req.body.password)) {
+    return res.status(403).json({ ok: false, error: 'Only pete.buo@gmail.com can set the pressure baseline.' });
+  }
+  try {
+    await staticPressureSvc.setBaseline(req.body.value);
+    res.json({ ok: true, state: staticPressureSvc.getState() });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+router.post('/thermostat/static-pressure/new-filter', async (req, res) => {
+  try {
+    await staticPressureSvc.resetFilter();
+    res.json({ ok: true, state: staticPressureSvc.getState() });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });
   }
