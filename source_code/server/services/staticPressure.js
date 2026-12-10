@@ -75,6 +75,43 @@
  * there for the rest of the call, push alert.
  * Sensor problem → hold Medium (= the old behavior) + fault.
  *
+ * ── Too tight even on the lowest step: relief through the zones ───────────
+ * Lines of defense, in order, before the dump takes air into the basement:
+ *   1  fan step down (above)
+ *   2  useful zones — a zone that isn't calling but is already past its
+ *      target in the direction the system is working (warmer than target
+ *      while cooling, cooler while heat-pump heating; even 0.1 °F) opens to
+ *      its balance %, warmest first, one at a time. That air does real work.
+ *      It stays open until the zone is 0.5 °F past target, then becomes a
+ *      line-3 zone (or closes, if relief isn't needed any more).
+ *   3  relief zones — any other zone that isn't calling, opened in 10 %
+ *      notches up to reliefMaxPercent (dashboard, default 50 %, 0 = never).
+ *      A round butterfly damper's open area is roughly 1 − cos(angle): 30 %
+ *      rotation is only ~11 % open, 50 % ~29 %, 70 % ~55 % — low settings
+ *      relieve very little.
+ *      Fewest dampers, smallest opening: the newest relief zone grows to
+ *      the max before another is added; the zone closest to its target goes
+ *      first. Never a zone that's off, calling for the opposite mode, past a
+ *      safety limit, without a reading, or 1.5 °F past target; one that
+ *      drifts 2 °F past target is let go.
+ *   4  the barometric dump (passive).
+ * Lines 2-3 act only in auto, while the compressor runs, on the lowest step
+ * allowed right now, with sensors and baseline good: duct static over the
+ * step-down line (B + 0.12) or TESP over the max, held 1 min after dampers
+ * and the step have settled → one action, then wait for the dampers to sit
+ * still a minute (a full fresh average) and act again if still tight.
+ * Once it's back in range everything holds. Line-3 notches are given back,
+ * newest first:
+ *   • when another zone starts calling (more open duct) — a notch each time
+ *     the dampers settle, as long as it stays in range;
+ *   • or once the duct is roomy enough that the fan could have stepped up —
+ *     one per 5 min, never within 10 min of the last opening. While any are
+ *     open the fan doesn't step up; giving them back comes first.
+ * If a release turns out to be needed back within 10 min, releases pause
+ * for 30 min. A zone that starts a call of its own just takes its damper
+ * over. All of it is in memory only: it ends with the call (or a sensor
+ * problem), and after a restart those dampers simply close.
+ *
  * ── Baseline B: learned, never entered ────────────────────────────────────
  * B = duct static with every zone open on Turbo, the least restrictive the
  * ducts ever get. Any call (off or auto mode) where every zone is calling,
@@ -147,12 +184,25 @@ const BASELINE_JUMP = 0.30;        // samples further than this (fraction of B) 
 const BASELINE_CONFIRM = 3;        // …until this many in a row agree with each other
 const HISTORY_DAYS = 400;
 
+// Relief through the zones — see "Too tight even on the lowest step" above.
+const RELIEF_ENGAGE_MS = 60 * 1000;        // too tight this long (dampers + step settled) → open something
+const RELIEF_RELEASE_MS = 5 * 60 * 1000;   // roomy this long → give one relief notch back
+const RELIEF_MIN_HOLD_MS = 10 * 60 * 1000; // …but never within this long of the last opening
+const RELIEF_REGRET_MS = 10 * 60 * 1000;   // tight again this soon after a release → it was needed…
+const RELIEF_RETRY_MS = 30 * 60 * 1000;    // …so hold everything this long before trying again
+const RELIEF_STEP_PCT = 10;                // relief zones open / close in 10 % notches
+const WARM_OPEN_F = 0.1;                   // non-calling zone this far on the wrong side of target = useful
+const WARM_CLOSE_F = 0.5;                  // …stays useful until it's this far past target
+const RELIEF_ADD_LIMIT_F = 1.5;            // a relief zone can't be one already this far past target…
+const RELIEF_OVERCOOL_F = 2.0;             // …and is let go if it gets this far
+
 const STEPS = ['Low', 'Medium', 'Turbo'];
 
 const DEFAULTS = {
   mode: 'off',              // 'off' | 'auto'
   ch23: -10,
   maxTespIn: 0.80,
+  reliefMaxPercent: 50,     // 3rd line of defense: how far a relief zone may open (0 = never)
   baselineIn: null,         // learned — see "Baseline B" above
   baselineSetAt: null,      // first learned
   baselineUpdatedAt: null,  // last sample that moved it
@@ -323,7 +373,7 @@ function simulate() {
   const step = ctl.step;
   if (!step) return { tespIn: 0, filterIn: 0 };
   const q = stepCfm(s.ch23)[step];
-  const open = hvac.zones.reduce((sum, z) => sum + (SIM_DESIGN_CFM[z.id] || 300) * (z.damperPercent / 100), 0);
+  const open = hvac.zones.reduce((sum, z) => sum + (SIM_DESIGN_CFM[z.id] || 300) * ((z.damperPercent || 0) / 100), 0);
   let supply = open > 0 ? 0.25 * (q / open) ** 2 : 2;
   const dumpOpens = 0.441;
   if (supply > dumpOpens) supply = dumpOpens + (supply - dumpOpens) * 0.15;
@@ -441,7 +491,9 @@ async function poll() {
 }
 
 // ── HVAC context from thermostat.js ─────────────────────────────────────────
-// zones: [{ id, label, calling, damperPercent, damperMoving, balancePercent }]
+// zones: [{ id, label, calling (damper open for its own call), heatCalling,
+//          coolCalling, on, safety, temp, target, damperPercent (null =
+//          unknown), damperMoving, balancePercent }]
 function setHvacContext(ctx) {
   hvac = { ...hvac, ...ctx, updatedAt: Date.now() };
 }
@@ -581,6 +633,11 @@ function decide(s, now) {
   ctl.downSince = null;
 
   const upAt = ctl.step === 'Low' ? th.upFromLowIn : th.upFromMediumIn;
+  if (higher && d <= upAt && hasReliefZones()) {
+    ctl.upSince = null;
+    ctl.reason = `Room to spare (${d.toFixed(2)}") — closing relief dampers before stepping up`;
+    return;
+  }
   if (higher && d <= upAt) {
     ctl.upSince ??= now;
     if (now - ctl.upSince >= HOLD_MS) {
@@ -618,6 +675,7 @@ function resolveOutputs({ compressorOn, heating, timerStage2, now = Date.now() }
       capIndex: 2, safetyAlerted: false, tubeFault: false,
       baselineSince: null, baselineTaken: false, callDp: {}, filterDropSince: null,
     });
+    clearRelief(now, 'new call');
   }
   ctl.heating = !!heating;
 
@@ -633,6 +691,252 @@ function resolveOutputs({ compressorOn, heating, timerStage2, now = Date.now() }
   updateFilter(now);
   updateFaultAlerts(getSettings(), now);
   return { y2: ctl.step === 'Turbo', dhCut: ctl.step === 'Low' };
+}
+
+// ── Relief through the zones (lines 2 and 3) ────────────────────────────────
+// zoneId -> { kind: 'useful' | 'relief', percent, since, seq }
+const relief = {
+  zones: {},
+  seq: 0,
+  tightSince: null, roomySince: null,
+  lastOpenAt: 0, lastReleaseAt: 0, holdUntil: 0,
+  callers: [],      // zones calling last tick — a new caller means relief may not be needed
+  recheck: false,   // a zone started calling: give relief back one notch at a time while it stays in range
+  status: 'Standing by',
+  exhausted: false, // tight on the lowest step and nowhere left to open — the dump has it
+  lastAction: null, // { at, text }
+};
+
+function reliefZone(id) { return hvac.zones.find(z => z.id === id); }
+function hasReliefZones() { return Object.values(relief.zones).some(r => r.kind === 'relief'); }
+
+// How far a zone is on the "wants this air" side of its target: + = warmer
+// than target while cooling (cooler while heating). null = no reading.
+function wantsAir(z, heating) {
+  if (typeof z.temp !== 'number' || typeof z.target !== 'number') return null;
+  return heating ? z.target - z.temp : z.temp - z.target;
+}
+
+function reliefEligible(z, heating) {
+  return z && !z.calling && z.on !== false && (z.safety || 'normal') === 'normal' &&
+    !(heating ? z.coolCalling : z.heatCalling) && wantsAir(z, heating) != null &&
+    (z.balancePercent ?? 100) > 0;
+}
+
+function reliefLog(now, text) {
+  relief.lastAction = { at: now, text };
+  console.log(`[StaticPressure] Relief: ${text}`);
+}
+
+function clearRelief(now, why) {
+  if (Object.keys(relief.zones).length) reliefLog(now, `released every relief zone (${why})`);
+  relief.zones = {};
+  relief.tightSince = null;
+  relief.roomySince = null;
+  relief.holdUntil = 0;
+  relief.lastReleaseAt = 0;
+  relief.exhausted = false;
+  relief.recheck = false;
+}
+
+// Housekeeping every tick, whatever the pressure: zones change under us.
+function tidyRelief(s, now, heating) {
+  const cap = z => Math.min(s.reliefMaxPercent, z.balancePercent ?? 100);
+  for (const [id, r] of Object.entries(relief.zones)) {
+    const z = reliefZone(id);
+    if (z?.calling) { delete relief.zones[id]; reliefLog(now, `${z.label} started a call of its own — it has the damper now`); continue; }
+    if (!reliefEligible(z, heating)) { delete relief.zones[id]; reliefLog(now, `${z?.label || id} closed — no longer safe to send air there`); continue; }
+    const w = wantsAir(z, heating);
+    if (r.kind === 'useful') {
+      if (w > -WARM_CLOSE_F) continue;
+      if (cap(z) > 0) {
+        r.kind = 'relief';
+        r.percent = Math.min(r.percent, cap(z));
+        reliefLog(now, `${z.label} reached its target — kept ${r.percent} % open for relief`);
+      } else {
+        delete relief.zones[id];
+        reliefLog(now, `${z.label} reached its target — closed`);
+      }
+    } else if (w >= WARM_OPEN_F) {
+      r.kind = 'useful';
+      r.percent = z.balancePercent ?? 100;
+      reliefLog(now, `${z.label} drifted past its target — opened fully, it can use the air`);
+    } else if (w <= -RELIEF_OVERCOOL_F) {
+      delete relief.zones[id];
+      reliefLog(now, `${z.label} closed — ${heating ? 'warm' : 'cool'} enough, ${RELIEF_OVERCOOL_F} °F past its target`);
+    } else if (r.percent > cap(z)) {
+      if (cap(z) <= 0) { delete relief.zones[id]; reliefLog(now, `${z.label} closed — relief max is now 0 %`); }
+      else r.percent = cap(z);
+    }
+  }
+}
+
+// One step of relief. Returns false when there's nowhere left to send air.
+function openMore(s, now, heating) {
+  const zones = hvac.zones.filter(z => reliefEligible(z, heating) && !z.damperMoving);
+
+  // Line 2: a zone already past its target that isn't open for it yet.
+  const useful = zones
+    .filter(z => wantsAir(z, heating) >= WARM_OPEN_F - 1e-9 && relief.zones[z.id]?.kind !== 'useful')
+    .sort((a, b) => wantsAir(b, heating) - wantsAir(a, heating));
+  if (useful.length) {
+    const z = useful[0];
+    relief.zones[z.id] = { kind: 'useful', percent: z.balancePercent ?? 100, since: now, seq: ++relief.seq };
+    reliefLog(now, `opened ${z.label} to ${z.balancePercent ?? 100} % — ${wantsAir(z, heating).toFixed(1)} °F ${heating ? 'under' : 'over'} its target, it can use the air`);
+    return true;
+  }
+
+  // Line 3: grow an open relief zone before adding another.
+  const max = s.reliefMaxPercent;
+  if (!(max > 0)) return false;
+  const open = Object.entries(relief.zones).filter(([, r]) => r.kind === 'relief').sort((a, b) => b[1].seq - a[1].seq);
+  for (const [id, r] of open) {
+    const z = reliefZone(id);
+    const cap = Math.min(max, z.balancePercent ?? 100);
+    if (r.percent < cap && !z.damperMoving) {
+      r.percent = Math.min(cap, r.percent + RELIEF_STEP_PCT);
+      reliefLog(now, `opened ${z.label} further, to ${r.percent} % (relief)`);
+      return true;
+    }
+  }
+  const next = zones
+    .filter(z => !relief.zones[z.id] && wantsAir(z, heating) > -RELIEF_ADD_LIMIT_F)
+    .sort((a, b) => wantsAir(b, heating) - wantsAir(a, heating))[0];
+  if (!next) return false;
+  const pct = Math.min(RELIEF_STEP_PCT, max, next.balancePercent ?? 100);
+  relief.zones[next.id] = { kind: 'relief', percent: pct, since: now, seq: ++relief.seq };
+  reliefLog(now, `opened ${next.label} to ${pct} % (relief)`);
+  return true;
+}
+
+function releaseOne(now) {
+  const [entry] = Object.entries(relief.zones).filter(([, r]) => r.kind === 'relief').sort((a, b) => b[1].seq - a[1].seq);
+  if (!entry) return false;
+  const [id, r] = entry;
+  const label = reliefZone(id)?.label || id;
+  if (r.percent <= RELIEF_STEP_PCT) {
+    delete relief.zones[id];
+    reliefLog(now, `pressure's comfortable — closed ${label}`);
+  } else {
+    r.percent -= RELIEF_STEP_PCT;
+    reliefLog(now, `pressure's comfortable — eased ${label} back to ${r.percent} %`);
+  }
+  return true;
+}
+
+// Called by thermostat.js every tick BEFORE it drives the dampers, after
+// setHvacContext(). Returns { zoneId: { percent, kind } } — extra opening
+// for zones that aren't calling. Never closes anything a call wants open:
+// thermostat.js takes the larger of the two.
+function reliefTargets(now = Date.now()) {
+  const s = getSettings();
+  const out = () => Object.fromEntries(Object.entries(relief.zones).map(([id, r]) => [id, { percent: r.percent, kind: r.kind }]));
+
+  if (s.mode !== 'auto') { clearRelief(now, 'autopilot off'); relief.status = 'Off — needs Auto'; return {}; }
+  if (!ctl.running || !ctl.step) { clearRelief(now, 'call ended'); relief.status = 'Standing by'; return {}; }
+  const avg = averages(now);
+  const th = thresholdsFor(s);
+  if (!th || !avg.ok || ctl.tubeFault) {
+    clearRelief(now, 'no trustworthy pressure reading');
+    relief.status = !th ? 'Waiting for the baseline to be learned' : 'Paused — pressure readings not trustworthy';
+    return {};
+  }
+
+  const heating = ctl.heating;
+  tidyRelief(s, now, heating);
+
+  // A zone that just started calling adds open duct — the relief may not be
+  // needed any more. Recheck: give it back a notch at a time while it stays
+  // in range (stops at the first sign of tight).
+  const callers = hvac.zones.filter(z => z.calling).map(z => z.id);
+  const newCaller = callers.find(id => !relief.callers.includes(id));
+  relief.callers = callers;
+  if (newCaller && hasReliefZones() && !relief.recheck) {
+    relief.recheck = true;
+    reliefLog(now, `${reliefZone(newCaller)?.label || newCaller} started calling — checking whether relief is still needed`);
+  }
+
+  const atBottom = !nextLower(ctl.step);
+  const d = avg.ductIn;
+  const tight = d > th.downAboveIn || (avg.tespOk && avg.tespIn > s.maxTespIn);
+  const roomyBelow = ctl.step === 'Low' ? th.upFromLowIn : ctl.step === 'Medium' ? th.upFromMediumIn : th.baselineIn - 0.05;
+  const roomy = d <= roomyBelow;
+  // A calling zone whose damper hasn't got there yet (it starts moving right
+  // after this) means the reading is about to change — not settled either.
+  const callPending = hvac.zones.some(z => z.calling && !z.damperMoving &&
+    (z.damperPercent ?? 0) < (z.balancePercent ?? 100) - 2);
+  const settled = dampersQuiet(now) && !callPending && now - ctl.stepSince >= STEP_SETTLE_MS;
+  const n = Object.keys(relief.zones).length;
+  if (!tight || !atBottom) relief.exhausted = false;
+
+  if (!settled) {
+    relief.tightSince = null; relief.roomySince = null;
+    relief.status = n ? 'Holding — waiting for dampers and fan to settle' : 'Standing by';
+    return out();
+  }
+
+  if (tight && atBottom) {
+    relief.roomySince = null;
+    relief.recheck = false;
+    if (relief.lastReleaseAt && now - relief.lastReleaseAt < RELIEF_REGRET_MS && now >= relief.holdUntil) {
+      relief.holdUntil = now + RELIEF_RETRY_MS;
+      reliefLog(now, `that release was still needed — holding relief for ${RELIEF_RETRY_MS / 60000} min`);
+    }
+    // The first opening waits a minute to be sure; once relief is under way
+    // each settled reading (dampers still ≥ 60 s = a full fresh average)
+    // is trusted straight away, so the dump isn't left open any longer.
+    relief.tightSince ??= now;
+    if (now - relief.tightSince >= (n ? 0 : RELIEF_ENGAGE_MS)) {
+      relief.tightSince = null;
+      if (openMore(s, now, heating)) {
+        relief.lastOpenAt = now;
+        relief.exhausted = false;
+        relief.status = 'Opening zones to take pressure off';
+      } else {
+        relief.exhausted = true;
+        relief.status = s.reliefMaxPercent > 0
+          ? 'Every zone that can take air is open — the dump takes the rest'
+          : 'No zone can use the air and relief max is 0 % — the dump takes the rest';
+      }
+    } else {
+      relief.status = `Still tight on ${ctl.step} (${d.toFixed(2)}") — opening a zone soon`;
+    }
+    return out();
+  }
+  relief.tightSince = null;
+
+  if (!tight && hasReliefZones() && relief.recheck && now >= relief.holdUntil) {
+    relief.roomySince = null;
+    releaseOne(now);
+    relief.lastReleaseAt = now;
+    if (!hasReliefZones()) relief.recheck = false;
+    relief.status = 'A zone started calling — easing relief back while pressure stays in range';
+    return out();
+  }
+  if (!hasReliefZones()) relief.recheck = false;
+
+  if (roomy && hasReliefZones()) {
+    relief.roomySince ??= now;
+    const ready = now - relief.roomySince >= RELIEF_RELEASE_MS && now - relief.lastOpenAt >= RELIEF_MIN_HOLD_MS && now >= relief.holdUntil;
+    if (ready) {
+      releaseOne(now);
+      relief.lastReleaseAt = now;
+      relief.roomySince = null;
+      relief.status = 'Giving relief back — pressure is comfortable';
+    } else {
+      relief.status = now < relief.holdUntil ? 'Holding relief — a recent release had to be undone' : 'Pressure is comfortable — easing relief back soon';
+    }
+    return out();
+  }
+  relief.roomySince = null;
+  relief.status = n ? `Holding — duct static ${d.toFixed(2)}" is in range` : (atBottom ? 'Standing by — pressure is fine' : `Standing by — fan steps come first (on ${ctl.step})`);
+  return out();
+}
+
+function reliefState() {
+  return Object.entries(relief.zones).map(([id, r]) => ({
+    id, label: reliefZone(id)?.label || id, kind: r.kind, percent: r.percent, since: r.since,
+  }));
 }
 
 // ── Filter gauge ────────────────────────────────────────────────────────────
@@ -809,6 +1113,7 @@ function accountRuntime(now) {
   if (ctl.running && ctl.step && dt > 0) {
     const e = todayEntry();
     e.minutes[ctl.step] = round((e.minutes[ctl.step] || 0) + dt / 60000, 1);
+    if (Object.keys(relief.zones).length) e.reliefMin = round((e.reliefMin || 0) + dt / 60000, 1);
     historyDirty = true;
   }
   if (historyDirty && now - lastHistoryFlush >= 30 * 60 * 1000) flushHistory(now);
@@ -923,6 +1228,11 @@ async function setOptions(patch) {
     if (!Number.isFinite(n) || n < 0.3 || n > 1.2) throw new Error('maxTespIn must be between 0.3 and 1.2');
     next.maxTespIn = n;
   }
+  if (patch.reliefMaxPercent !== undefined) {
+    const n = Number(patch.reliefMaxPercent);
+    if (!Number.isInteger(n) || n < 0 || n > 100) throw new Error('reliefMaxPercent must be a whole number from 0 to 100');
+    next.reliefMaxPercent = n;
+  }
   if (patch.filterChangeRatio !== undefined) {
     const n = Number(patch.filterChangeRatio);
     if (!Number.isFinite(n) || n < 1.2 || n > 5) throw new Error('filterChangeRatio must be between 1.2 and 5');
@@ -1014,6 +1324,13 @@ function getState() {
       lastChange: s.filter.lastChange,
       note: ctl.filterNote || null,
     },
+    relief: {
+      maxPercent: s.reliefMaxPercent,
+      zones: reliefState(),
+      status: relief.status,
+      exhausted: relief.exhausted,
+      lastAction: relief.lastAction,
+    },
     zonesOpen: hvac.zones.filter(z => z.calling && (z.damperPercent ?? 0) > 0).map(z => z.label),
     dampersSettled: dampersQuiet(now),
     faults: getFaults(),
@@ -1048,7 +1365,8 @@ module.exports = {
   setOptions,
   setBaseline,
   resetFilter,
+  reliefTargets,
   STEPS,
   // Test hooks — let a script feed readings and a clock without hardware.
-  _test: { pushSample, ctl, crc8, thresholdsFor, stepCfm, averages, samples, nextBaseline, getSettings },
+  _test: { pushSample, ctl, crc8, thresholdsFor, stepCfm, averages, samples, nextBaseline, getSettings, relief },
 };

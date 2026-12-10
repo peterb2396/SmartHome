@@ -108,6 +108,60 @@ function FilterTrend({ days }) {
   );
 }
 
+// The order things happen in when the ducts are too tight — see
+// staticPressure.js "Too tight even on the lowest step". Lit = in use now.
+function ReliefLines({ state }) {
+  const { relief, running, mode, step } = state;
+  const useful = relief.zones.filter(z => z.kind === "useful");
+  const capped = relief.zones.filter(z => z.kind === "relief");
+  const auto = mode === "auto";
+  const lines = [
+    { title: "Fan steps down", sub: running && step ? `On ${step}` : "Always first", lit: auto && running },
+    { title: "Warm zones open", sub: useful.length ? useful.map(z => z.label).join(", ") : "Zones already past target", lit: useful.length > 0 },
+    { title: `Relief zones ≤ ${relief.maxPercent}%`,
+      sub: capped.length ? capped.map(z => `${z.label} ${z.percent}%`).join(", ") : relief.maxPercent > 0 ? "Fewest, smallest opening" : "Turned off (0%)",
+      lit: capped.length > 0 },
+    { title: "Basement dump", sub: relief.exhausted ? "Taking the rest now" : "Last resort", lit: relief.exhausted, warn: true },
+  ];
+  return (
+    <div style={{ ...card, padding: "0.8rem 1rem", marginTop: 12 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: 8, marginBottom: 8 }}>
+        <div style={{ fontSize: "0.68rem", fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--text-muted)" }}>
+          Before air goes to the basement
+        </div>
+        <div style={{ fontSize: "0.76rem", color: "var(--text-secondary)" }}>{auto ? relief.status : "Needs Auto"}</div>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 6 }}>
+        {lines.map((l, i) => {
+          const color = l.warn ? "var(--warning)" : "var(--accent)";
+          return (
+            <div key={l.title} style={{
+              display: "flex", gap: 8, alignItems: "flex-start", padding: "0.5rem 0.6rem", borderRadius: 10,
+              border: `1px solid ${l.lit ? color : "var(--border)"}`,
+              background: l.lit ? (l.warn ? "var(--tint-warning)" : "var(--bg-surface-alt)") : "transparent",
+            }}>
+              <span style={{
+                flex: "0 0 auto", width: 20, height: 20, borderRadius: "50%", fontSize: "0.7rem", fontWeight: 800,
+                display: "flex", alignItems: "center", justifyContent: "center",
+                background: l.lit ? color : "var(--bg-surface-alt)", color: l.lit ? "white" : "var(--text-muted)",
+              }}>{i + 1}</span>
+              <span style={{ minWidth: 0 }}>
+                <span style={{ display: "block", fontSize: "0.78rem", fontWeight: 700, color: l.lit ? "var(--text-primary)" : "var(--text-secondary)" }}>{l.title}</span>
+                <span style={{ display: "block", fontSize: "0.7rem", color: "var(--text-muted)" }}>{l.sub}</span>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {relief.lastAction && (
+        <div style={{ fontSize: "0.7rem", color: "var(--text-muted)", marginTop: 6 }}>
+          Last: {relief.lastAction.text} · {new Date(relief.lastAction.at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const pillBtn = (active, color, textColor) => ({
   border: "none", borderRadius: 999, padding: "0.3rem 0.75rem", fontWeight: 700, fontSize: "0.78rem",
   cursor: "pointer", whiteSpace: "nowrap",
@@ -132,6 +186,9 @@ export default function StaticPressureCard() {
     if (v === null || Number.isNaN(v)) return;
     setOptions({ [key]: v });
   }
+
+  const reliefMax = Number(draft.reliefMaxPercent ?? state.relief?.maxPercent ?? 50);
+  const commitRelief = () => commit("reliefMaxPercent", v => Math.round(Number(v)));
 
   function confirmResetFilter() {
     if (window.confirm("Reset the filter gauge to 0%? Only needed if you swapped a filter that was still nearly clean, or switched to a different kind — normal changes are detected on their own.")) resetFilter();
@@ -194,6 +251,22 @@ export default function StaticPressureCard() {
           <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)", marginTop: 6 }}>
             Duct {readings.ok ? fmt(readings.ductIn) : "—"} · filter {readings.filterOk ? fmt(readings.filterIn) : "—"}
           </div>
+          <div style={{ borderTop: "1px solid var(--border)", marginTop: 10, paddingTop: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.74rem", color: "var(--text-secondary)" }}>
+              <span>Relief zones may open</span>
+              <b style={{ color: "var(--text-primary)", fontVariantNumeric: "tabular-nums" }}>
+                {reliefMax === 0 ? "never" : `up to ${reliefMax}%`}
+              </b>
+            </div>
+            <input type="range" min={0} max={100} step={5} value={reliefMax}
+              aria-label="Relief zone maximum opening"
+              onChange={e => setDraft(d => ({ ...d, reliefMaxPercent: e.target.value }))}
+              onPointerUp={commitRelief} onKeyUp={commitRelief} onBlur={commitRelief}
+              style={{ width: "100%", accentColor: "var(--accent)", margin: "4px 0 0" }} />
+            <div style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}>
+              For zones that aren't calling, when the fan's already on its lowest step
+            </div>
+          </div>
         </Tile>
 
         <Tile title="Fan step">
@@ -227,6 +300,8 @@ export default function StaticPressureCard() {
           <FilterTrend days={history} />
         </Tile>
       </div>
+
+      {state.relief && <ReliefLines state={state} />}
 
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 12, fontSize: "0.8rem", color: "var(--text-secondary)" }}>
         <span>

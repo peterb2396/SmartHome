@@ -26,7 +26,8 @@
  *                                     (staticPressure.js)
  * GET  /thermostat/static-pressure/history — daily filter % / max TESP / minutes per step
  * POST /thermostat/static-pressure/settings — { mode? ('off' | 'auto'), ch23?, maxTespIn?,
- *                                     filterChangeRatio?, invert?: { tesp?, filter? },
+ *                                     reliefMaxPercent? (0-100), filterChangeRatio?,
+ *                                     invert?: { tesp?, filter? },
  *                                     password } — restricted like balance below
  * POST /thermostat/static-pressure/baseline — { value?, password } override the
  *                                     learned baseline by hand, or no value to clear it
@@ -219,8 +220,8 @@ router.post('/thermostat/static-pressure/settings', async (req, res) => {
     return res.status(403).json({ ok: false, error: 'Only pete.buo@gmail.com can change fan-step settings.' });
   }
   try {
-    const { mode, ch23, maxTespIn, filterChangeRatio, invert } = req.body;
-    await staticPressureSvc.setOptions({ mode, ch23, maxTespIn, filterChangeRatio, invert });
+    const { mode, ch23, maxTespIn, reliefMaxPercent, filterChangeRatio, invert } = req.body;
+    await staticPressureSvc.setOptions({ mode, ch23, maxTespIn, reliefMaxPercent, filterChangeRatio, invert });
     res.json({ ok: true, state: staticPressureSvc.getState() });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });
