@@ -10,9 +10,10 @@ export const setNewPassword = (resetCode, pass, email) => api.post("/setNewPassw
 export const getUser    = (user_id) => api.post("/user", { user_id });
 
 // ── Settings ─────────────────────────────────────────────────────────────────
-export const getSettings    = () => api.get("/settings");
-export const putSetting     = (key, value) => api.post("/settings", { key, value });
-export const getUsers       = () => api.get("/users");
+// Logged-in only — see server/api/misc.js's requireUser().
+export const getSettings    = () => api.get("/settings", { headers: { Authorization: `Bearer ${token()}` } });
+export const putSetting     = (key, value) => api.post("/settings", { key, value }, { headers: { Authorization: `Bearer ${token()}` } });
+export const getUsers       = () => api.get("/users", { headers: { Authorization: `Bearer ${token()}` } });
 
 // ── Devices / Lights (SmartThings — smart plugs / appliances only now) ───────
 export const listDevices    = () => api.get("/list-devices");
