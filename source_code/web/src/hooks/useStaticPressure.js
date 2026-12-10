@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import {
   getStaticPressure, getStaticPressureHistory,
-  setStaticPressureSettings, setStaticPressureBaseline, newFilterInstalled,
+  setStaticPressureSettings, resetFilterGauge,
 } from "../api";
 
 const POLL_MS = 10000;
@@ -59,8 +59,7 @@ export function useStaticPressure() {
   return {
     state, history, error,
     setOptions: (body) => apply(() => setStaticPressureSettings(body)),
-    setBaseline: (value) => apply(() => setStaticPressureBaseline(value)),
-    newFilter: () => apply(newFilterInstalled),
+    resetFilter: () => apply(resetFilterGauge),
     refetch: fetchState,
   };
 }

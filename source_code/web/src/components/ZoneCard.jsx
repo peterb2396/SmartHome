@@ -28,6 +28,25 @@ function formatCountdown(untilIso) {
   return hours === 0 ? `${minutes}m` : `${hours}h ${minutes}m`;
 }
 
+// Why a damper sits where it does — see thermostat.js Pass 2 and
+// staticPressure.js (relief zones).
+const ROLE_TEXT = {
+  useful: "sharing airflow — it's past its target",
+  relief: "pressure relief",
+  blower: "held open while the blower finishes",
+};
+
+function damperText({ damperPercent, damperMoving, damperMovingTo, damperRole }) {
+  if (damperMoving) {
+    return damperPercent == null
+      ? `re-syncing to ${damperMovingTo === 100 ? "fully open" : "closed"}…`
+      : `${damperMoving} to ${damperMovingTo}%…`;
+  }
+  if (damperPercent == null) return "position unknown — re-syncs on its next move";
+  const role = ROLE_TEXT[damperRole];
+  return `${Math.round(damperPercent)}% open${role && damperPercent > 0 ? ` · ${role}` : ""}`;
+}
+
 // idleReason: set when this zone's equipment isn't currently being acted on
 // at all (e.g. an air-handler-only zone while gas mode has handed control
 // to the boiler, which can't serve or cool this room). The zone's own
@@ -40,10 +59,13 @@ export default function ZoneCard({ zone, onStep, onToggle, onOpenSchedule, onBal
   const {
     id, label, on, target, currentTemp: current, calling, coolCalling,
     safety = "normal", overridden, overrideUntil, environment,
-    damperPercent, damperMoving, balancePercent, manualHeatActive, manualHeatUntil,
+    damperPercent, damperMoving, damperMovingTo, damperKnown, damperRole,
+    balancePercent, manualHeatActive, manualHeatUntil,
   } = zone;
   const inSafetyOverride = safety !== "normal";
-  const hasDamper = damperPercent != null; // boiler zones (simple on/off valves) don't have this
+  // Boiler zones (simple on/off valves) have no damper. An air-handler zone
+  // whose position is unknown (power lost mid-move) still shows the row.
+  const hasDamper = damperPercent != null || damperKnown === false;
 
   return (
     <div style={{
@@ -138,7 +160,7 @@ export default function ZoneCard({ zone, onStep, onToggle, onOpenSchedule, onBal
       {hasDamper && (
         <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.72rem", color: "var(--text-muted)" }}>
-            <span>Damper {damperMoving ? `${damperMoving}…` : `${damperPercent}% open`}</span>
+            <span>Damper {damperText({ damperPercent, damperMoving, damperMovingTo, damperRole })}</span>
             <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
               {!isRestrictedUser() && <FaLock size={9} title="Only pete.buo@gmail.com can change this" />}
               Balance {balancePercent ?? 100}%

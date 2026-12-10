@@ -114,22 +114,22 @@
  *                         something this project's I2C board touches. See
  *                         the wiring guide for both.
  *
- * Damper actuation is proportional, not just open/closed: each zone tracks
- * an internal angle (0-90°), exposed as a 0-100% position. A call drives
- * the damper to that zone's configured `balancePercent` (default 100,
- * tunable per zone for airflow balancing — see setZoneBalance()); ending a
- * call always drives back to a hard 0%, never left partially open. Motor
- * spec is 60±0.5s for a full 0→100% traverse (`FULL_TRAVEL_SECONDS` per
- * zone below) — a partial move is timed proportionally
- * (|Δposition| / 100 * FULL_TRAVEL_SECONDS), same rate in both directions.
- * See driveDamper().
+ * Damper actuation is proportional, not just open/closed (EcoJay APDM-B60,
+ * 3-wire floating, 60 s per stroke — see dampers.js, which owns every move
+ * and remembers positions across restarts). A call drives the damper to
+ * that zone's configured `balancePercent` (default 100, tunable per zone
+ * for airflow balancing — see setZoneBalance()). When a call ends it goes
+ * back to 0 % — unless the static-pressure autopilot is using it as a
+ * relief zone (staticPressure.js reliefTargets(): a non-calling zone opened
+ * to take pressure off before the basement dump has to), or the blower is
+ * still running and it's the last open damper (see Pass 2 in tick()).
  *
  * Professional-grade control: short-cycle prevention on the compressor
  * (shortCycle.js), a reversing-valve-before-compressor sequencing delay so
- * the valve never flips under load, fan purge after a call ends, boot-time
- * damper homing (no position-feedback sensor exists, so every zone is
- * driven to a known 0% on startup rather than trusting a possibly-stale
- * remembered position), and graceful all-relays-off on SIGINT/SIGTERM.
+ * the valve never flips under load, fan purge after a call ends, damper
+ * positions remembered across restarts (no re-homing — a damper is only
+ * re-synced against its end stop when its position is genuinely unknown,
+ * see dampers.js), and graceful all-relays-off on SIGINT/SIGTERM.
  */
 
 const moment      = require('moment');
@@ -146,6 +146,7 @@ const { readEnvironment: readEnv, updateEnvironmentAlerts: updateEnvAlerts } = r
 const { sendPush } = require('./mail');
 const zoneHistory = require('./zoneHistory');
 const staticPressure = require('./staticPressure');
+const dampers     = require('./dampers');
 
 const CRON_OPTS = { scheduled: true, timezone: astro.TZ };
 // 3°F total swing (±1.5 around target) — widened from 0.5 per explicit
@@ -196,9 +197,6 @@ const ZONES = [
   { id: 'office',        label: 'Office',         tempSensor: 'temp-office',        openCh: 6, closeCh: 7, fullTravelSeconds: 61 },
 ];
 
-// Below this a partial correction isn't worth pulsing a relay for — avoids
-// chattering the damper motor over a 1-2% rounding-sized difference.
-const MIN_DAMPER_MOVE_PERCENT = 3;
 
 // ── Air handler wire-color -> function map (AIR_HANDLER_BOARD channels) ─────
 // Only B, Y1, Y2, G, W1, W2 are real, code-driven relay channels. R
@@ -250,8 +248,8 @@ const DEFAULT_SETTINGS = {
   // the schedule moves into a different block — see resolveTarget().
   // balancePercent: how far open this zone's damper drives while actively
   // calling — default fully open (100), tune down per zone for airflow
-  // balancing (see setZoneBalance()). Ending a call always drives to 0
-  // regardless of this value. manualHeatUntil: epoch-ms expiry of a manual
+  // balancing (see setZoneBalance()). Ending a call drives back to 0 (unless
+  // pressure relief is using the zone). manualHeatUntil: epoch-ms expiry of a manual
   // "force heat on now" override, or null — see setManualHeat()/tick().
   zones: Object.fromEntries(ZONES.map(z => [z.id, { on: true, target: 68, schedule: [], override: null, balancePercent: 100, manualHeatUntil: null }])),
 };
@@ -317,15 +315,15 @@ function clampTarget(target) {
 // ── In-memory runtime state (ephemeral, like sensorStore) ───────────────────
 // safety: 'normal' | 'below-min' | 'above-max' — hysteresis state for the
 // hard floor/ceiling, tracked independently of the zone's own on/off state.
-// damperPercent is the last commanded/assumed position (0-100); damperMoving
-// is 'opening' | 'closing' | null while a pulse is in flight — see
-// driveDamper(). Starts at 0 (closed): init() immediately re-homes every
-// zone for real on boot rather than trusting this default, since a restart
-// could have occurred mid-motion and there's no physical position feedback.
+// Damper position/motion lives in dampers.js. temp/target are this tick's
+// reading and effective target (for the static-pressure relief logic);
+// damperRole says why the damper is where it is: 'call' | 'useful' |
+// 'relief' | 'blower' (held open while the blower finishes) | null.
 const runtime = Object.fromEntries(
   ZONES.map(z => [z.id, {
     calling: false, coolCalling: false, safety: 'normal', envStatus: {},
-    damperPercent: 0, damperMoving: null, callingSinceMs: 0, maxCallAlerted: false,
+    callingSinceMs: 0, maxCallAlerted: false,
+    temp: null, target: null, damperRole: null,
   }])
 );
 
@@ -358,10 +356,6 @@ const fanState = { on: false, purgeUntil: 0 };
 // electric elements (matches original behavior, resistive heat has none
 // of a compressor's cycling concerns).
 const electricState = { on: false, onAt: 0 };
-// Last time any damper started or finished a move — the static-pressure
-// autopilot doesn't judge duct pressure until dampers have been still for a
-// minute (see staticPressure.js).
-let lastDamperActivityMs = 0;
 
 // ── Settings helpers ─────────────────────────────────────────────────────────
 function getSettings() {
@@ -484,7 +478,7 @@ function updateSafetyState(zone, rt, currentTemp, settings) {
 // 'auto' mode, even on a night the cost comparison correctly picked gas as
 // cheapest, the boiler never actually got `systemActive` (this function
 // still said '4zone'), while the air handler's own damper opened anyway
-// (driveDamper() only looks at rt.calling, not which source is supposed
+// (the damper pass only looks at rt.calling, not which source is supposed
 // to deliver it) with neither its compressor nor electric coil allowed to
 // fire (both gated on activeSource being 'air'/'electric' specifically,
 // and it was 'gas'). Net effect: the damper opened, calling for heat, and
@@ -556,6 +550,8 @@ async function tick() {
     // should have, and heat cuts within one tick (worst case ~3.5 minutes
     // of total bus downtime, not all night).
     const currentTemp = typeof reading?.value === 'number' && !reading.stale ? reading.value : null;
+    rt.temp = currentTemp;
+    rt.target = resolveTarget(zs, now);
 
     updateSafetyState(zone, rt, currentTemp, settings);
     updateEnvironmentAlerts(zone, rt, readEnvironment(zone, rt));
@@ -661,29 +657,66 @@ async function tick() {
   const anyHeatCalling = ZONES.some(z => runtime[z.id].calling);
   const airHandlesHeat = activeSource === 'air';
 
+  // What each zone's own call wants from its damper.
+  const callTargets = {};
   for (const zone of ZONES) {
     const zs = settings.zones[zone.id];
     const rt = runtime[zone.id];
     const heatSuppressed = rt.calling && anyCooling && airHandlesHeat;
     const wantOpen = (rt.calling && !heatSuppressed) || rt.coolCalling;
-    driveDamper(zone, rt, wantOpen, zs.balancePercent ?? 100);
+    callTargets[zone.id] = wantOpen ? Math.max(0, Math.min(100, zs.balancePercent ?? 100)) : 0;
   }
 
-  // What the static-pressure autopilot needs to know about the zones this
-  // tick — which are calling, where each damper is, whether any is moving.
-  staticPressure.setHvacContext({
-    zones: ZONES.map(z => {
-      const rt = runtime[z.id];
-      return {
-        id: z.id, label: z.label,
-        calling: rt.calling || rt.coolCalling,
-        damperPercent: rt.damperPercent, damperMoving: rt.damperMoving,
-        balancePercent: settings.zones[z.id].balancePercent ?? 100,
-      };
-    }),
-    dampersBusy: ZONES.some(z => runtime[z.id].damperMoving),
-    lastDamperActivityMs,
+  // What the static-pressure autopilot needs to know about the zones — which
+  // are calling, how warm each is against its target, where each damper is.
+  // Sent before it plans relief and again after the dampers have been driven.
+  const hvacZones = () => ZONES.map(z => {
+    const rt = runtime[z.id];
+    const zs = settings.zones[z.id];
+    return {
+      id: z.id, label: z.label,
+      calling: callTargets[z.id] > 0,
+      heatCalling: rt.calling, coolCalling: rt.coolCalling,
+      on: zs.on !== false, safety: rt.safety,
+      temp: rt.temp, target: rt.target,
+      damperPercent: dampers.position(z.id), damperMoving: dampers.moving(z.id),
+      balancePercent: zs.balancePercent ?? 100,
+    };
   });
+  const sendHvacContext = () => staticPressure.setHvacContext({
+    zones: hvacZones(),
+    dampersBusy: dampers.anyMoving(),
+    lastDamperActivityMs: dampers.lastActivityMs(),
+  });
+  sendHvacContext();
+
+  // Relief zones (lines 2 and 3 against high duct pressure) only ever ADD
+  // opening to zones that aren't calling — a call always gets its balance %.
+  const relief = staticPressure.reliefTargets(Date.now());
+  const targets = {};
+  for (const zone of ZONES) {
+    const r = relief[zone.id];
+    targets[zone.id] = Math.max(callTargets[zone.id], r ? r.percent : 0);
+    runtime[zone.id].damperRole = callTargets[zone.id] > 0 ? 'call' : (r && r.percent > 0 ? r.kind : null);
+  }
+
+  // Never shut the last open damper while the blower is still moving air
+  // (compressor held on by its minimum run time, or the fan purge after a
+  // call). Closing everything there just sends it all through the dump.
+  // Whatever's open stays put until the blower stops, then closes normally.
+  const blowerRunning = fanState.on || compressorState.on;
+  const holdForBlower = blowerRunning && ZONES.every(z => targets[z.id] === 0);
+  for (const zone of ZONES) {
+    if (holdForBlower) {
+      const pos = dampers.position(zone.id);
+      if (pos == null || pos > 0 || dampers.moving(zone.id)) {
+        if (pos == null || pos > 0) runtime[zone.id].damperRole = 'blower';
+        continue;
+      }
+    }
+    dampers.drive(zone, targets[zone.id]);
+  }
+  sendHvacContext();
 
   driveAirHandler(settings, activeSource, anyCooling, anyHeatCalling, Date.now());
 
@@ -699,40 +732,6 @@ async function tick() {
     zoneId: z.id, currentTemp: z.currentTemp, target: z.target,
     calling: z.calling, coolCalling: z.coolCalling,
   })));
-}
-
-// Proportional damper actuation over I2C: drives toward `targetPercent`
-// while calling, or hard to 0% once the call ends (never left partially
-// open — see the module header). Won't interrupt an in-flight pulse
-// (no position feedback, so reversing mid-travel is avoided — the next
-// tick re-evaluates once the current move finishes) and skips moves smaller
-// than MIN_DAMPER_MOVE_PERCENT to avoid chattering the motor over rounding
-// noise.
-function driveDamper(zone, rt, wantOpen, targetPercent) {
-  if (rt.damperMoving) return;
-
-  const desired = wantOpen ? Math.max(0, Math.min(100, targetPercent)) : 0;
-  const delta = desired - rt.damperPercent;
-  if (Math.abs(delta) < MIN_DAMPER_MOVE_PERCENT) return;
-
-  const opening = delta > 0;
-  const ch = opening ? zone.openCh : zone.closeCh;
-  const otherCh = opening ? zone.closeCh : zone.openCh;
-  const durationMs = Math.round((Math.abs(delta) / 100) * zone.fullTravelSeconds * 1000);
-
-  i2cRelay.setChannel(DAMPER_BOARD, otherCh, false); // hard interlock — never both relays energized at once
-  i2cRelay.setChannel(DAMPER_BOARD, ch, true);
-  rt.damperMoving = opening ? 'opening' : 'closing';
-  lastDamperActivityMs = Date.now();
-  console.log(`[Thermostat] ${zone.label} damper ${rt.damperMoving} ${rt.damperPercent}% -> ${desired}% (${(durationMs / 1000).toFixed(1)}s pulse)`);
-
-  setTimeout(() => {
-    i2cRelay.setChannel(DAMPER_BOARD, ch, false);
-    rt.damperPercent = desired;
-    rt.damperMoving = null;
-    lastDamperActivityMs = Date.now();
-    console.log(`[Thermostat] ${zone.label} damper now ${desired}%`);
-  }, durationMs);
 }
 
 // Drives Y1 immediately. Y2 (Turbo) and DH_CUT (Low) come from the
@@ -1034,8 +1033,8 @@ async function setZoneSchedule(zoneId, schedule) {
 }
 
 // Per-zone damper balance — how far open (0-100%) this zone drives while
-// actively calling. Purely an airflow-tuning knob; ending a call always
-// still drives to a hard 0% regardless of this value (see driveDamper()).
+// actively calling. Purely an airflow-tuning knob; it also caps how far
+// pressure relief may open this zone (see staticPressure.js).
 async function setZoneBalance(zoneId, balancePercent) {
   const settings = getSettings();
   if (!settings.zones[zoneId]) throw new Error(`Unknown zone ${zoneId}`);
@@ -1198,8 +1197,14 @@ function getState() {
         safety: rt.safety,
         environment: readEnvironment(zone, rt),
         balancePercent: zs.balancePercent ?? 100,
-        damperPercent: rt.damperPercent,
-        damperMoving: rt.damperMoving,
+        // null while the position is unknown (power was lost mid-move) —
+        // the next move re-syncs it against an end stop. damperKnown keeps
+        // the row visible in that case.
+        damperPercent: dampers.position(zone.id),
+        damperKnown: dampers.position(zone.id) != null,
+        damperMoving: dampers.moving(zone.id),
+        damperMovingTo: dampers.movingTo(zone.id),
+        damperRole: rt.damperRole,
         // Manual "force heat on now" override state — see setManualHeat()/
         // tick(). manualHeatActive is the live, already-expiry-checked
         // boolean the UI should key its toggle off of; manualHeatUntil is
@@ -1213,12 +1218,12 @@ function getState() {
 
 // ── Graceful shutdown ────────────────────────────────────────────────────────
 // De-energize everything on a planned stop/restart rather than leaving
-// relays (compressor, valves, dampers mid-pulse) energized. Damper timers
-// in flight are simply superseded — whatever position they were driving
-// toward gets abandoned in favor of "off", and boot-time homing on the next
-// start re-establishes a known 0% regardless.
+// relays (compressor, valves, dampers mid-pulse) energized. A damper cut off
+// mid-move has its real progress worked out from elapsed time and saved
+// first (dampers.shutdown()), so the next start knows where it stopped.
 function shutdown(signal) {
   console.log(`[Thermostat] ${signal} received — de-energizing all relays.`);
+  dampers.shutdown();
   i2cRelay.allOff();
   process.exit(0);
 }
@@ -1247,6 +1252,9 @@ async function init() {
   }
 
   i2cRelay.init();
+  // Before anything writes to the damper board: dampers.init() reads it
+  // first, to tell "Node restarted, relays held" from "board lost power".
+  dampers.init(ZONES, DAMPER_BOARD);
   boiler.init();
 
   // Closes a real startup gap: i2cRelay.js only zeroes a board's registers
@@ -1273,22 +1281,6 @@ async function init() {
   const now = Date.now();
   compressorState.lastOffAt = now; // boot counts as "just turned off" for short-cycle purposes
   compressorState.lastOnAt = 0;
-
-  // Boot-time damper homing: no physical position feedback exists, so
-  // rather than trust whatever damperPercent defaulted to in memory, every
-  // zone gets a real full-length close pulse on startup to guarantee an
-  // actual, known 0% before the control loop starts making relative moves
-  // off of it.
-  for (const zone of ZONES) {
-    i2cRelay.setChannel(DAMPER_BOARD, zone.openCh, false);
-    i2cRelay.setChannel(DAMPER_BOARD, zone.closeCh, true);
-    console.log(`[Thermostat] ${zone.label} damper homing to 0% (${zone.fullTravelSeconds}s)`);
-    setTimeout(() => {
-      i2cRelay.setChannel(DAMPER_BOARD, zone.closeCh, false);
-      runtime[zone.id].damperPercent = 0;
-      console.log(`[Thermostat] ${zone.label} damper homed.`);
-    }, zone.fullTravelSeconds * 1000);
-  }
 
   const settings = getSettings();
   const today = moment().format('YYYY-MM-DD');

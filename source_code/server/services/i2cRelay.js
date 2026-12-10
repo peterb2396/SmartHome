@@ -65,8 +65,10 @@ function registerBoard(address) {
   boards.set(address, board);
   if (!usingMock) {
     try {
-      i2cBus.writeByteSync(address, CONFIG_PORT0, 0x00);
+      // Output latch first, then switch the pins to outputs — so a chip in
+      // its power-on state (latch 0xFF) never drives "all on" even briefly.
       i2cBus.writeByteSync(address, OUTPUT_PORT0, 0x00);
+      i2cBus.writeByteSync(address, CONFIG_PORT0, 0x00);
     } catch (e) {
       console.error(`[I2CRelay] Failed to initialize board 0x${address.toString(16)}:`, e.message);
     }
@@ -94,6 +96,30 @@ function setChannel(address, channel, on) {
   }
 }
 
+// What a board was doing BEFORE this process touched it — read once at boot,
+// before the first setChannel() on that address zeroes it. Lets a restart
+// tell "Node restarted, the board kept its relays" (config register 0x00:
+// some earlier process set every pin to output) from "the board lost power"
+// (config 0xFF, the chip's power-on default: every pin an input floating
+// HIGH, which energizes every relay on these active-high boards). Returns
+// null off the Pi, after the board's already been registered, or on a read
+// error — callers must treat null as "unknown".
+function readBoard(address) {
+  if (usingMock || boards.has(address)) return null;
+  try {
+    const config = i2cBus.readByteSync(address, CONFIG_PORT0);
+    const output = i2cBus.readByteSync(address, OUTPUT_PORT0);
+    const channels = Array.from({ length: 8 }, (_, ch) => {
+      const bit = !!(output & (1 << ch));
+      return ACTIVE_HIGH ? bit : !bit;
+    });
+    return { config, output, configured: config === 0x00, channels };
+  } catch (e) {
+    console.error(`[I2CRelay] Couldn't read board 0x${address.toString(16)}:`, e.message);
+    return null;
+  }
+}
+
 function getChannel(address, channel) {
   const board = boards.get(address);
   if (!board) return false;
@@ -114,4 +140,4 @@ function init() {
   openBus();
 }
 
-module.exports = { init, registerBoard, setChannel, getChannel, allOff };
+module.exports = { init, registerBoard, readBoard, setChannel, getChannel, allOff };

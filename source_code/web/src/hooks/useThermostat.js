@@ -40,7 +40,7 @@ function defaultState() {
         humidity: { value: null, status: null }, pressure: { value: null, status: null },
         voc: { value: null, status: null }, co2: { value: null, status: null },
       },
-      balancePercent: 100, damperPercent: 0, damperMoving: null,
+      balancePercent: 100, damperPercent: 0, damperMoving: null, damperKnown: true, damperRole: null,
     })),
   };
 }

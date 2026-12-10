@@ -68,8 +68,7 @@ export const getZoneHistory = (id, from, to) => api.get(`/thermostat/zone/${id}/
 export const getStaticPressure        = () => api.get("/thermostat/static-pressure");
 export const getStaticPressureHistory = () => api.get("/thermostat/static-pressure/history");
 export const setStaticPressureSettings = (body) => api.post("/thermostat/static-pressure/settings", { ...body, password: token() });
-export const setStaticPressureBaseline = (value) => api.post("/thermostat/static-pressure/baseline", { value, password: token() });
-export const newFilterInstalled       = () => api.post("/thermostat/static-pressure/new-filter");
+export const resetFilterGauge         = () => api.post("/thermostat/static-pressure/new-filter");
 
 // ── Gas boiler (separate hydronic system, same 4 zones as the air handler) ──
 export const getBoiler         = () => api.get("/thermostat/boiler");
