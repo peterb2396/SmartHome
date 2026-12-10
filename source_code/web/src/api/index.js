@@ -61,6 +61,15 @@ export const setThermostatRates = (rates) => api.post("/thermostat/rates", rates
 export const setThermostatAvailability = (source, available) => api.post("/thermostat/availability", { source, available });
 export const getZoneHistory = (id, from, to) => api.get(`/thermostat/zone/${id}/history`, { params: { from, to } });
 
+// Static pressure autopilot + filter gauge (server/services/staticPressure.js).
+// Settings and baseline are restricted server-side like damper balance;
+// "new filter installed" is open to anyone.
+export const getStaticPressure        = () => api.get("/thermostat/static-pressure");
+export const getStaticPressureHistory = () => api.get("/thermostat/static-pressure/history");
+export const setStaticPressureSettings = (body) => api.post("/thermostat/static-pressure/settings", { ...body, password: token() });
+export const setStaticPressureBaseline = (value) => api.post("/thermostat/static-pressure/baseline", { value, password: token() });
+export const newFilterInstalled       = () => api.post("/thermostat/static-pressure/new-filter");
+
 // ── Gas boiler (separate hydronic system, same 4 zones as the air handler) ──
 export const getBoiler         = () => api.get("/thermostat/boiler");
 export const setBoilerZone     = (id, body) => api.post(`/thermostat/boiler/zone/${id}`, body);

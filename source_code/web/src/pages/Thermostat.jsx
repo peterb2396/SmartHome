@@ -11,6 +11,7 @@ import RatesModal    from "../components/RatesModal";
 import Spinner       from "../components/Spinner";
 import PageHeader    from "../components/PageHeader";
 import ZoneHistoryChart from "../components/ZoneHistoryChart";
+import StaticPressureCard from "../components/StaticPressureCard";
 import { CONTAINER_NARROW, CONTAINER_WIDE, GRID_COMPACT, pageContainerStyle } from "../styles/tokens";
 
 const SHOW_MONITOR_ZONES_KEY = "thermostat.showMonitorZones";
@@ -193,6 +194,10 @@ export default function Thermostat() {
           {" "}{unresponsiveZones.length === 1 ? "sensor" : "sensors"}. Those zones won't call for heat or cooling until the hardware is wired up.
         </div>
       )}
+
+      {/* Duct static pressure, fan step autopilot and filter gauge — the air
+          handler's blower, so shown regardless of which plant has the heat. */}
+      <StaticPressureCard />
 
       <div ref={modeToggleRef} style={{ marginBottom: "1.5rem" }}>
         <ModeToggle

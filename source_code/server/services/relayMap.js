@@ -42,9 +42,10 @@ const SEED_RELAYS = [
   { address: 0x21, channel: 1, label: 'B — heating reversing valve' },
   { address: 0x21, channel: 2, label: 'Y1 — compressor stage 1' },
   { address: 0x21, channel: 3, label: 'G — indoor fan' },
-  { address: 0x21, channel: 4, label: 'Y2 — compressor stage 2' },
+  { address: 0x21, channel: 4, label: 'Y2 — compressor stage 2 / Turbo (COM fed from DH cut NC)' },
   { address: 0x21, channel: 5, label: 'W1 — electric heat stage 1' },
   { address: 0x21, channel: 6, label: 'W2 — electric heat stage 2' },
+  { address: 0x21, channel: 7, label: 'DH cut — static-pressure Low step (COM from Y1 NO, NC to DH + Y2 COM)' },
   // Boiler board (0x22) — re-piped to match the air handler's 4-zone layout
   // exactly (see boiler.js's header); CH1-CH3 (channels 0-2) are unused.
   { address: 0x22, channel: 4, label: 'Office zone valve' },

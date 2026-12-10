@@ -12,6 +12,7 @@ const sensors = require('./sensorStore');
 const gpioSvc = require('./gpio');
 const rs485Svc = require('./rs485');
 const lutronSvc = require('./lutron');
+const staticPressureSvc = require('./staticPressure');
 
 function getFaults() {
   const faults = [];
@@ -55,6 +56,10 @@ function getFaults() {
       faults.push({ id: `leak-${name}`, message: `Water leak detected: ${name.replace('leak-', '').replace(/-/g, ' ')}` });
     }
   }
+
+  // Static-pressure sensors/tubes, over-limit TESP, filter due — see
+  // staticPressure.js. Sensor faults only count once its mode isn't 'off'.
+  faults.push(...staticPressureSvc.getFaults());
 
   return faults;
 }
