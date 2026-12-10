@@ -52,7 +52,7 @@ function isAfterSunset() {
 
 // ── Sunrise/sunset for any date, computed locally ─────────────────────────────
 // The fetch above only covers today, in mutable module state. Schedules
-// (plugSchedules.js) need any date and must work with the API down, so
+// (deviceSchedules.js) need any date and must work with the API down, so
 // this is the standard almanac algorithm (USNO "Almanac for Computers",
 // official zenith 90°50′) for this house's LAT/LNG — within a minute or so
 // of sunrise-sunset.org. Returns local moments on `date`'s calendar day.

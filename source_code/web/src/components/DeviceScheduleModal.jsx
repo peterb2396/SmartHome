@@ -13,17 +13,21 @@ const DAYS = [
   { value: 6, short: "S", label: "Saturday" },
 ];
 const SUN_EVENTS = ["sunrise", "sunset"];
+const LEVELS = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
+const FULL = 100;
 
 // A new rule undoes the one above it — on at 6 PM, then off at 11 PM.
-function newRule(previous) {
+function newRule(previous, dimmable) {
   const action = previous?.action === "on" ? "off" : "on";
-  return { action, at: action === "on" ? "18:00" : "23:00", days: ALL_DAYS };
+  return { action, at: action === "on" ? "18:00" : "23:00", days: ALL_DAYS, ...(dimmable && { level: FULL }) };
 }
 
-// Edits one smart plug's schedule rules — see
-// server/services/plugSchedules.js for how they run. Saves the whole list
-// at once; removing every rule and saving clears the schedule.
-export default function PlugScheduleModal({ device, schedule, sunrise, sunset, maxRules, onClose, onSave }) {
+// Edits one plug's or light's schedule rules — see
+// server/services/deviceSchedules.js for how they run. A dimmer's "Turn on"
+// rules also set its brightness. Saves the whole list at once; removing
+// every rule and saving clears the schedule.
+export default function DeviceScheduleModal({ device, schedule, sunrise, sunset, maxRules, onClose, onSave }) {
+  const dimmable = !!device.status?.components?.main?.switchLevel;
   const [rules, setRules] = useState((schedule?.rules || []).map(r => ({ ...r, days: [...r.days] })));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -47,7 +51,10 @@ export default function PlugScheduleModal({ device, schedule, sunrise, sunset, m
     setSaving(true);
     setError(null);
     try {
-      await onSave(device.deviceId, device.label, rules);
+      // A dimmer's "on" always carries the brightness shown for it.
+      await onSave(device.deviceId, device.label, rules.map(r => (
+        dimmable && r.action === "on" ? { ...r, level: r.level ?? FULL } : r
+      )));
       onClose();
     } catch (e) {
       setError(e.message);
@@ -81,13 +88,13 @@ export default function PlugScheduleModal({ device, schedule, sunrise, sunset, m
 
         <div style={{ padding: "1.25rem 1.5rem", overflowY: "auto", flex: 1 }}>
           <p style={{ margin: "0 0 1rem", fontSize: "0.82rem", color: "var(--text-muted)" }}>
-            Each rule switches the plug at its time. In between, the plug stays however it was left, so you can
+            Each rule switches {device.label} at its time. In between, it stays however it was left, so you can
             still switch it by hand.
           </p>
 
           {rules.length === 0 && (
             <p style={{ margin: "0 0 0.75rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
-              No rules yet — add one to switch this plug automatically.
+              No rules yet — add one to switch it automatically.
             </p>
           )}
 
@@ -104,6 +111,13 @@ export default function PlugScheduleModal({ device, schedule, sunrise, sunset, m
                     <option value="on">Turn on</option>
                     <option value="off">Turn off</option>
                   </select>
+                  {dimmable && r.action === "on" && (
+                    <select value={r.level ?? FULL} onChange={e => updateRule(i, { level: Number(e.target.value) })}
+                      aria-label="Brightness" style={{ ...inputStyle, flex: "0 1 84px" }}>
+                      {(LEVELS.includes(r.level ?? FULL) ? LEVELS : [...LEVELS, r.level].sort((a, b) => b - a))
+                        .map(l => <option key={l} value={l}>{l}%</option>)}
+                    </select>
+                  )}
                   <select value={timing}
                     onChange={e => updateRule(i, { at: e.target.value === "time" ? (r.action === "on" ? "18:00" : "23:00") : e.target.value })}
                     aria-label="When" style={{ ...inputStyle, flex: "2 1 170px" }}>
@@ -148,7 +162,7 @@ export default function PlugScheduleModal({ device, schedule, sunrise, sunset, m
             );
           })}
 
-          <button onClick={() => setRules(prev => [...prev, newRule(prev[prev.length - 1])])} disabled={atLimit} style={{
+          <button onClick={() => setRules(prev => [...prev, newRule(prev[prev.length - 1], dimmable)])} disabled={atLimit} style={{
             display: "flex", alignItems: "center", gap: 6, marginTop: 6,
             background: "var(--bg-surface)", border: "1px dashed #cbd5e1", color: "var(--text-secondary)",
             borderRadius: 10, padding: "0.6rem 1rem", fontWeight: 600, fontSize: "0.85rem",

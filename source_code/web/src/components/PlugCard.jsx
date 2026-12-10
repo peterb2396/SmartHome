@@ -1,31 +1,11 @@
-import { FaPlug, FaPowerOff, FaClock, FaExclamationTriangle } from "react-icons/fa";
-import { formatTime } from "../utils";
+import { FaPlug, FaPowerOff } from "react-icons/fa";
 
-// "Turns on at 4:39 PM", "Turns off tomorrow at 11:00 PM", "Turns on Mon at sunset (4:41 PM)".
-function describeNext({ at, action, sun }) {
-  const when = new Date(at);
-  const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const days = Math.round((startOfDay(when) - startOfDay(new Date())) / 86400000);
-  const day = days === 0 ? "" : days === 1 ? "tomorrow " : `${when.toLocaleDateString([], { weekday: "short" })} `;
-  return `Turns ${action} ${day}at ${sun ? `${sun} (${formatTime(at)})` : formatTime(at)}`;
-}
-
-function scheduleSummary(schedule) {
-  if (schedule === undefined) return "Loading schedule…";
-  return schedule?.next ? describeNext(schedule.next) : "No schedule";
-}
-
-// One SmartThings smart plug: tap to switch it, plus a strip showing what
-// its schedule (server/services/plugSchedules.js) will do next and the
-// last scheduled switch that failed, if any. `schedule` is undefined until
-// schedules have loaded and null for a plug without one; `onEditSchedule`
-// is null until they've loaded, so the editor never opens over a schedule
-// it hasn't seen.
-export default function PlugCard({ device, schedule, onToggle, onEditSchedule }) {
+// One SmartThings smart plug: tap to switch it. `children` (the Lights
+// page's ScheduleStrip) goes along the bottom.
+export default function PlugCard({ device, onToggle, children }) {
   const main      = device.status?.components?.main || {};
   const isOn      = main.switch?.switch?.value === "on";
   const isOffline = main.healthCheck?.["DeviceWatch-DeviceStatus"]?.value === "offline";
-  const failure   = schedule?.lastFailure;
 
   return (
     <div style={{
@@ -70,35 +50,7 @@ export default function PlugCard({ device, schedule, onToggle, onEditSchedule })
         </button>
       </div>
 
-      {/* Schedule strip — stays usable while the plug is offline, so a schedule can be set up ahead of time. */}
-      <div style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8,
-        borderTop: "1px solid var(--border)", paddingTop: 10,
-      }}>
-        <div style={{ minWidth: 0, fontSize: "0.76rem", lineHeight: 1.35 }}>
-          {failure && (
-            <div title={failure.message} style={{
-              color: "var(--danger)", fontWeight: 600, display: "flex", alignItems: "center", gap: 5,
-              whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
-            }}>
-              <FaExclamationTriangle size={10} style={{ flexShrink: 0 }} />
-              Couldn't turn {failure.action} at {formatTime(failure.at)}
-            </div>
-          )}
-          <div style={{ color: schedule?.next ? "var(--text-secondary)" : "var(--text-muted)" }}>
-            {scheduleSummary(schedule)}
-          </div>
-        </div>
-        <button onClick={() => onEditSchedule(device)} disabled={!onEditSchedule} style={{
-          display: "flex", alignItems: "center", gap: 6, flexShrink: 0,
-          padding: "0.4rem 0.7rem", borderRadius: 8, border: "1px solid var(--border)",
-          background: "var(--bg-card)", color: "var(--text-secondary)",
-          fontSize: "0.76rem", fontWeight: 600,
-          cursor: onEditSchedule ? "pointer" : "not-allowed", opacity: onEditSchedule ? 1 : 0.55,
-        }}>
-          <FaClock size={11} /> Schedule
-        </button>
-      </div>
+      {children}
     </div>
   );
 }

@@ -18,7 +18,7 @@ const zoneAudioHardware = require('../services/zoneAudioHardware');
 const spotify = require('../services/spotify');
 const lutron = require('../services/lutron');
 const laundry = require('../services/laundry');
-const plugSchedules = require('../services/plugSchedules');
+const deviceSchedules = require('../services/deviceSchedules');
 
 // Route modules
 const smarthome = require('./smarthome');
@@ -35,7 +35,7 @@ const logRoutes         = require('./logs');
 const soundRoutes       = require('./sound');
 const lutronRoutes      = require('./lutron');
 const laundryRoutes     = require('./laundry');
-const plugScheduleRoutes = require('./plugSchedules');
+const deviceScheduleRoutes = require('./deviceSchedules');
 
 // Installed synchronously, before anything else logs, so the Console
 // terminal's history starts from the very first boot message.
@@ -67,7 +67,7 @@ logStream.install();
   // never opens the Telnet connection at all, so no more reconnect churn.
   rs485.init(() => nodeRegistry.getState().configured);
   laundry.init(); // dryer-load counting; the laundry node itself is polled by rs485 above
-  plugSchedules.init(); // smart plug on/off rules, run here so they work with no browser open
+  deviceSchedules.init(); // plug/light on/off rules, run here so they work with no browser open
   faultLed.init();
   await cameraSvc.initRecorders(); // start recording for all enabled cameras
 })();
@@ -86,6 +86,6 @@ router.use(logRoutes);
 router.use(soundRoutes);
 router.use(lutronRoutes);
 router.use(laundryRoutes);
-router.use(plugScheduleRoutes);
+router.use(deviceScheduleRoutes);
 
 module.exports = router;

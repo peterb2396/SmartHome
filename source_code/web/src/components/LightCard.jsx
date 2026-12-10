@@ -1,6 +1,8 @@
 import { FaCog, FaLightbulb, FaFan } from "react-icons/fa";
 
-export default function LightCard({ device, onToggle, onPreview, onCommit, onSettings }) {
+// One light, on/off switch or fan. `children` (the Lights page's
+// ScheduleStrip) goes along the bottom.
+export default function LightCard({ device, onToggle, onPreview, onCommit, onSettings, children }) {
   const showSettings = typeof onSettings === "function";
   const main       = device.status?.components?.main || {};
   const isFan      = device.name?.toLowerCase().includes("fan");
@@ -26,7 +28,7 @@ export default function LightCard({ device, onToggle, onPreview, onCommit, onSet
       <div style={{
         background: isOn ? "linear-gradient(135deg, var(--tint-warning) 0%, var(--bg-card) 100%)" : "var(--bg-card)",
         borderRadius: 14, border: `1px solid ${isOn ? "#fde68a" : "var(--border)"}`,
-        boxShadow: "0 1px 3px rgba(0,0,0,0.07)", opacity: isOffline ? 0.55 : 1,
+        boxShadow: "0 1px 3px rgba(0,0,0,0.07)",
         transition: "all 0.25s",
       }}>
         {showSettings && (
@@ -42,45 +44,49 @@ export default function LightCard({ device, onToggle, onPreview, onCommit, onSet
         )}
 
         <div style={{ padding: "1.25rem" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: 12 }}>
-            <div
-              onClick={() => onToggle(device.deviceId, !isOn, toggleLevel)}
-              style={{
-                width: 44, height: 44, borderRadius: 10, display: "flex",
-                alignItems: "center", justifyContent: "center", fontSize: "1.15rem",
-                cursor: "pointer", transition: "all 0.25s",
-                background: isOn ? "var(--warning)" : "var(--bg-surface-alt)",
-                color: isOn ? "white" : "#9ca3af",
-                boxShadow: isOn ? "0 8px 20px rgba(251,191,36,0.3)" : "none",
-              }}>
-              {isFan ? <FaFan /> : <FaLightbulb />}
+          <div style={{ opacity: isOffline ? 0.55 : 1 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: 12 }}>
+              <div
+                onClick={() => onToggle(device.deviceId, !isOn, toggleLevel)}
+                style={{
+                  width: 44, height: 44, borderRadius: 10, display: "flex",
+                  alignItems: "center", justifyContent: "center", fontSize: "1.15rem",
+                  cursor: "pointer", transition: "all 0.25s",
+                  background: isOn ? "var(--warning)" : "var(--bg-surface-alt)",
+                  color: isOn ? "white" : "#9ca3af",
+                  boxShadow: isOn ? "0 8px 20px rgba(251,191,36,0.3)" : "none",
+                }}>
+                {isFan ? <FaFan /> : <FaLightbulb />}
+              </div>
+              <div>
+                <p style={{ fontWeight: 600, color: "var(--text-primary)", margin: 0, fontSize: "0.95rem" }}>{device.label}</p>
+                <p style={{ color: "var(--text-muted)", fontSize: "0.8rem", margin: 0 }}>{statusText}</p>
+              </div>
             </div>
-            <div>
-              <p style={{ fontWeight: 600, color: "var(--text-primary)", margin: 0, fontSize: "0.95rem" }}>{device.label}</p>
-              <p style={{ color: "var(--text-muted)", fontSize: "0.8rem", margin: 0 }}>{statusText}</p>
-            </div>
+
+            {(main.switchLevel || main.fanSpeed) && (
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                  <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>{isFan ? "Speed" : "Brightness"}</span>
+                  <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                    {isFan ? speedLabels[speedVal] : `${brightness}%`}
+                  </span>
+                </div>
+                <input type="range" min="0" max={maxVal} value={sliderVal}
+                  onChange={e => onPreview(device.deviceId, e.target.value)}
+                  onMouseUp={e => onCommit(device.deviceId, true, Number(e.target.value))}
+                  onTouchEnd={e => onCommit(device.deviceId, true, Number(e.target.value))}
+                  style={{
+                    width: "100%", height: 6, borderRadius: 3, outline: "none",
+                    cursor: "pointer", appearance: "none", border: "none",
+                    background: `linear-gradient(to right, var(--warning) 0%, var(--warning) ${isFan ? sliderVal * 25 : sliderVal}%, #e5e7eb ${isFan ? sliderVal * 25 : sliderVal}%, #e5e7eb 100%)`,
+                  }}
+                />
+              </div>
+            )}
           </div>
 
-          {(main.switchLevel || main.fanSpeed) && (
-            <div>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>{isFan ? "Speed" : "Brightness"}</span>
-                <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  {isFan ? speedLabels[speedVal] : `${brightness}%`}
-                </span>
-              </div>
-              <input type="range" min="0" max={maxVal} value={sliderVal}
-                onChange={e => onPreview(device.deviceId, e.target.value)}
-                onMouseUp={e => onCommit(device.deviceId, true, Number(e.target.value))}
-                onTouchEnd={e => onCommit(device.deviceId, true, Number(e.target.value))}
-                style={{
-                  width: "100%", height: 6, borderRadius: 3, outline: "none",
-                  cursor: "pointer", appearance: "none", border: "none",
-                  background: `linear-gradient(to right, var(--warning) 0%, var(--warning) ${isFan ? sliderVal * 25 : sliderVal}%, #e5e7eb ${isFan ? sliderVal * 25 : sliderVal}%, #e5e7eb 100%)`,
-                }}
-              />
-            </div>
-          )}
+          {children && <div style={{ marginTop: 12 }}>{children}</div>}
         </div>
       </div>
     </div>

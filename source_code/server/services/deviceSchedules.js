@@ -1,17 +1,19 @@
 /**
- * Smart Plug Schedules
+ * Device Schedules
  * ─────────────────────────────────────────────────────────────────
- * Turns SmartThings smart plugs on or off at set times. Runs here on the
- * Pi, so a schedule works with no browser open. Each plug has a list of
- * rules — "turn on|off at HH:mm|sunrise|sunset on these weekdays". Rules
- * are events, not windows: between them a plug stays however it was last
- * left, so switching it by hand on the Lights page is never fought.
+ * Turns SmartThings devices — smart plugs, lights (dimmable or not), fans —
+ * on or off at set times. Runs here on the Pi, so a schedule works with no
+ * browser open. Each device has a list of rules — "turn on|off at
+ * HH:mm|sunrise|sunset on these weekdays", and for a dimmer's "on" an
+ * optional brightness. Rules are events, not windows: between them a device
+ * stays however it was last left, so switching it by hand on the Lights
+ * page is never fought.
  *
  * ── Firing ─────────────────────────────────────────────────────────
  * A rule fires once per day, on the first tick at or after its time. If
- * that fails (SmartThings unreachable, plug offline) or the server was
+ * that fails (SmartThings unreachable, device offline) or the server was
  * down, it's retried every tick for up to CATCH_UP_MS after its time, then
- * dropped — a plug never flips hours late. The last day each rule fired is
+ * dropped — nothing flips hours late. The last day each rule fired is
  * persisted, so a restart never re-runs one that already did. Saving a new
  * or changed rule marks its already-passed occurrences as done, so it
  * starts from its next one instead of firing the moment it's saved.
@@ -19,8 +21,10 @@
  * Sunrise/sunset come from astro.sunTimes(), computed locally for the
  * house's location.
  *
- * Storage: settings keys
- *   'plugSchedules'    — { [deviceId]: { label, rules: [{ id, action: 'on'|'off', at: 'HH:mm'|'sunrise'|'sunset', days: [0-6, Sunday = 0] }] } }
+ * Storage: settings keys — still named for plugs, which is all this
+ * scheduled when they were created; renaming them would mean migrating
+ * live schedules for no gain.
+ *   'plugSchedules'    — { [deviceId]: { label, rules: [{ id, action: 'on'|'off', at: 'HH:mm'|'sunrise'|'sunset', days: [0-6, Sunday = 0], level?: 1-100 }] } }
  *   'plugScheduleRuns' — { [ruleId]: 'YYYY-MM-DD' } the latest day that rule has been handled for
  */
 
@@ -39,8 +43,8 @@ const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SUN_EVENTS = ['sunrise', 'sunset'];
 
 // ruleId -> { date, at, message } — the latest failed occurrence (`at` is
-// when it was due), cleared when that rule next succeeds. Memory only: it's for the Lights page to show,
-// not for deciding anything.
+// when it was due), cleared when that rule next succeeds. Memory only:
+// it's for the Lights page to show, not for deciding anything.
 const failures = {};
 let ticking = false;
 
@@ -53,7 +57,7 @@ function getRuns() {
 }
 
 // Every write is read-modify-write on the same two blobs — serialized so a
-// rule firing while its plug's schedule is being saved can't undo either.
+// rule firing while its device's schedule is being saved can't undo either.
 const writeMutex = new Mutex();
 
 function dateKey(day) {
@@ -81,34 +85,47 @@ function lastOccurrenceKey(rule, now) {
 }
 
 function describe(rule) {
-  if (SUN_EVENTS.includes(rule.at)) return `at ${rule.at}`;
-  return `at ${moment(rule.at, 'HH:mm').format('h:mm A')}`;
+  const when = SUN_EVENTS.includes(rule.at) ? `at ${rule.at}` : `at ${moment(rule.at, 'HH:mm').format('h:mm A')}`;
+  return rule.level ? `${rule.level}%, ${when}` : when;
 }
 
 function sameRule(a, b) {
-  return a.action === b.action && a.at === b.at && a.days.join() === b.days.join();
+  return a.action === b.action && a.at === b.at && a.level === b.level && a.days.join() === b.days.join();
+}
+
+// Same commands the Lights page sends (see lights.js) — a level only for a
+// dimmer, which is the only kind of device the page offers one for.
+function commandsFor(rule) {
+  const commands = [{ capability: 'switch', command: rule.action }];
+  if (rule.level) commands.push({ capability: 'switchLevel', command: 'setLevel', arguments: [rule.level] });
+  return commands;
 }
 
 function normalizeRules(input, existing) {
   if (!Array.isArray(input)) throw new Error('rules must be an array');
-  if (input.length > MAX_RULES) throw new Error(`A plug can have at most ${MAX_RULES} schedule rules`);
+  if (input.length > MAX_RULES) throw new Error(`A device can have at most ${MAX_RULES} schedule rules`);
   const existingIds = new Set(existing.map(r => r.id));
   return input.map(r => {
-    if (r?.action !== 'on' && r?.action !== 'off') throw new Error('Each rule must turn the plug on or off');
+    if (r?.action !== 'on' && r?.action !== 'off') throw new Error('Each rule must turn the device on or off');
     if (!SUN_EVENTS.includes(r.at) && !TIME_RE.test(r.at)) throw new Error(`"${r.at}" isn't a time (HH:mm), sunrise or sunset`);
     if (!Array.isArray(r.days) || !r.days.length || !r.days.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) {
       throw new Error('Each rule needs at least one day');
+    }
+    const hasLevel = r.action === 'on' && r.level != null;
+    if (hasLevel && !(Number.isInteger(r.level) && r.level >= 1 && r.level <= 100)) {
+      throw new Error('Brightness must be a whole number from 1 to 100');
     }
     return {
       id: existingIds.has(r.id) ? r.id : crypto.randomUUID(),
       action: r.action,
       at: r.at,
       days: [...new Set(r.days)].sort((a, b) => a - b),
+      ...(hasLevel && { level: r.level }),
     };
   });
 }
 
-// Replaces one plug's rules. An empty list removes its schedule.
+// Replaces one device's rules. An empty list removes its schedule.
 async function setSchedule(deviceId, label, rules) {
   if (typeof deviceId !== 'string' || !deviceId) throw new Error('deviceId is required');
   await writeMutex.runExclusive(async () => {
@@ -149,18 +166,18 @@ async function markRun(deviceId, ruleId, key) {
 
 async function run({ deviceId, label, rule, key, fire }) {
   try {
-    await smartthings.sendCommands(deviceId, [{ capability: 'switch', command: rule.action }]);
+    await smartthings.sendCommands(deviceId, commandsFor(rule));
   } catch (err) {
     const firstFailure = failures[rule.id]?.date !== key;
     failures[rule.id] = { date: key, at: fire.toISOString(), message: err.message };
     if (firstFailure) {
-      console.warn(`[PlugSchedule] Couldn't turn ${label} ${rule.action} (${describe(rule)}): ${err.message} — retrying for up to ${CATCH_UP_MS / 60000} min.`);
+      console.warn(`[Schedule] Couldn't turn ${label} ${rule.action} (${describe(rule)}): ${err.message} — retrying for up to ${CATCH_UP_MS / 60000} min.`);
     }
     return;
   }
   delete failures[rule.id];
   await markRun(deviceId, rule.id, key);
-  console.log(`[PlugSchedule] Turned ${label} ${rule.action} (${describe(rule)}).`);
+  console.log(`[Schedule] Turned ${label} ${rule.action} (${describe(rule)}).`);
 }
 
 async function tick() {
@@ -170,8 +187,8 @@ async function tick() {
     const now = moment();
     const runs = getRuns();
     const due = [];
-    for (const [deviceId, plug] of Object.entries(getSchedules())) {
-      for (const rule of plug.rules) {
+    for (const [deviceId, device] of Object.entries(getSchedules())) {
+      for (const rule of device.rules) {
         // Yesterday too — a rule just before midnight can still be catching up after it.
         for (const offset of [1, 0]) {
           const day = moment(now).subtract(offset, 'days').startOf('day');
@@ -179,21 +196,21 @@ async function tick() {
           const fire = fireTimeOn(rule, day);
           if (!fire || fire.isAfter(now) || now.diff(fire) > CATCH_UP_MS) continue;
           if (runs[rule.id] >= key) continue;
-          due.push({ deviceId, label: plug.label, rule, key, fire });
+          due.push({ deviceId, label: device.label, rule, key, fire });
         }
       }
     }
-    // Oldest first, so when two rules for one plug are both due the later one wins.
+    // Oldest first, so when two rules for one device are both due the later one wins.
     due.sort((a, b) => a.fire - b.fire);
     for (const job of due) await run(job);
   } catch (err) {
-    console.error('[PlugSchedule] Tick failed:', err.message);
+    console.error('[Schedule] Tick failed:', err.message);
   } finally {
     ticking = false;
   }
 }
 
-// The soonest upcoming fire across a plug's rules, up to a week ahead.
+// The soonest upcoming fire across a device's rules, up to a week ahead.
 function nextEvent(rules, now) {
   for (let offset = 0; offset <= 7; offset++) {
     const day = moment(now).add(offset, 'days').startOf('day');
@@ -203,7 +220,10 @@ function nextEvent(rules, now) {
       if (fire && fire.isAfter(now) && (!best || fire.isBefore(best.fire))) best = { fire, rule };
     }
     // Every fire on `day` is earlier than any on a later day.
-    if (best) return { at: best.fire.toISOString(), action: best.rule.action, sun: SUN_EVENTS.includes(best.rule.at) ? best.rule.at : null };
+    if (best) {
+      const { rule } = best;
+      return { at: best.fire.toISOString(), action: rule.action, sun: SUN_EVENTS.includes(rule.at) ? rule.at : null, level: rule.level ?? null };
+    }
   }
   return null;
 }
@@ -220,17 +240,17 @@ function lastFailure(rules) {
 function getState() {
   const now = moment();
   const { sunrise, sunset } = astro.sunTimes(now);
-  const plugs = {};
-  for (const [deviceId, plug] of Object.entries(getSchedules())) {
-    plugs[deviceId] = {
-      label: plug.label,
-      rules: plug.rules,
-      next: nextEvent(plug.rules, now),
-      lastFailure: lastFailure(plug.rules),
+  const devices = {};
+  for (const [deviceId, device] of Object.entries(getSchedules())) {
+    devices[deviceId] = {
+      label: device.label,
+      rules: device.rules,
+      next: nextEvent(device.rules, now),
+      lastFailure: lastFailure(device.rules),
     };
   }
   return {
-    plugs,
+    devices,
     sunrise: sunrise.toISOString(),
     sunset: sunset.toISOString(),
     limits: { maxRules: MAX_RULES },

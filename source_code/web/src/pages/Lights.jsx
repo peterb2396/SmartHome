@@ -2,12 +2,13 @@ import { useState, useEffect } from "react";
 import { FaLightbulb, FaTv, FaPlug } from "react-icons/fa";
 import { useDevices }  from "../hooks/useDevices";
 import { useSettings } from "../hooks/useSettings";
-import { usePlugSchedules } from "../hooks/usePlugSchedules";
+import { useDeviceSchedules } from "../hooks/useDeviceSchedules";
 import { deviceKind, formatOperatingState, recordLightUsage } from "../utils";
 import LightCard            from "../components/LightCard";
 import LightSettingsModal   from "../components/LightSettingsModal";
 import PlugCard             from "../components/PlugCard";
-import PlugScheduleModal    from "../components/PlugScheduleModal";
+import DeviceScheduleModal  from "../components/DeviceScheduleModal";
+import ScheduleStrip        from "../components/ScheduleStrip";
 import SectionHeader        from "../components/SectionHeader";
 import Spinner              from "../components/Spinner";
 import PageHeader           from "../components/PageHeader";
@@ -21,14 +22,14 @@ import { CONTAINER_WIDE, GRID_COMPACT, GRID_WIDE, pageContainerStyle } from "../
 export default function Lights() {
   const { devices, loading, setDeviceState, previewLevel } = useDevices();
   const { settings, users, updateSetting } = useSettings();
-  const { schedules, saveSchedule } = usePlugSchedules();
+  const { schedules, saveSchedule } = useDeviceSchedules();
 
   const [showLights,     setShowLights]     = useState(true);
   const [showAppliances, setShowAppliances] = useState(true);
   const [showPlugs,      setShowPlugs]      = useState(false);
   const [expandedRooms,  setExpandedRooms]  = useState({});
   const [modalDevice,    setModalDevice]    = useState(null);
-  const [schedulePlug,   setSchedulePlug]   = useState(null);
+  const [scheduleDevice, setScheduleDevice] = useState(null);
   const [initedSettings, setInitedSettings] = useState(false);
 
   // Seed settings.lights once
@@ -57,6 +58,15 @@ export default function Lights() {
   };
 
   const trackedToggle = (id, on, level) => { recordLightUsage(settings, updateSetting, id); setDeviceState(id, on, level); };
+
+  // Bottom of every light and plug card — see ScheduleStrip for the undefined/null states before schedules load.
+  const scheduleStrip = d => (
+    <ScheduleStrip
+      device={d}
+      schedule={schedules ? schedules.devices[d.deviceId] ?? null : undefined}
+      onEdit={schedules ? setScheduleDevice : null}
+    />
+  );
 
   // See deviceKind() for how lights, plugs and appliances are told apart.
   const lightsDevices     = devices.filter(d => deviceKind(d) === "light");
@@ -120,7 +130,9 @@ export default function Lights() {
                         onPreview={previewLevel}
                         onCommit={trackedToggle}
                         onSettings={id => setModalDevice(id)}
-                      />
+                      >
+                        {scheduleStrip(d)}
+                      </LightCard>
                     ))}
                   </div>
                 )}
@@ -186,25 +198,22 @@ export default function Lights() {
       {showPlugs && (
         <div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fill, minmax(${GRID_COMPACT}px, 1fr))`, gap: "1rem", marginBottom: "1.5rem" }}>
           {plugsDevices.map(d => (
-            <PlugCard
-              key={d.deviceId} device={d}
-              schedule={schedules ? schedules.plugs[d.deviceId] ?? null : undefined}
-              onToggle={(id, on) => setDeviceState(id, on, null)}
-              onEditSchedule={schedules ? setSchedulePlug : null}
-            />
+            <PlugCard key={d.deviceId} device={d} onToggle={(id, on) => setDeviceState(id, on, null)}>
+              {scheduleStrip(d)}
+            </PlugCard>
           ))}
         </div>
       )}
 
-      {/* Smart plug schedule editor */}
-      {schedulePlug && schedules && (
-        <PlugScheduleModal
-          device={schedulePlug}
-          schedule={schedules.plugs[schedulePlug.deviceId]}
+      {/* Plug/light schedule editor */}
+      {scheduleDevice && schedules && (
+        <DeviceScheduleModal
+          device={scheduleDevice}
+          schedule={schedules.devices[scheduleDevice.deviceId]}
           sunrise={schedules.sunrise}
           sunset={schedules.sunset}
           maxRules={schedules.limits.maxRules}
-          onClose={() => setSchedulePlug(null)}
+          onClose={() => setScheduleDevice(null)}
           onSave={saveSchedule}
         />
       )}
