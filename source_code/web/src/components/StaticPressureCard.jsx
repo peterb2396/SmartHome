@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { FaCog, FaExclamationTriangle, FaCheck } from "react-icons/fa";
+import { FaCog, FaExclamationTriangle } from "react-icons/fa";
 import { useStaticPressure } from "../hooks/useStaticPressure";
 import { card } from "../styles/tokens";
 
 // Duct static pressure, the autopilot's fan step, and the filter gauge —
 // see server/services/staticPressure.js for what every number means.
+// Nothing here needs pressing in normal use: the baseline is learned from
+// calls with every zone open, and a filter change is spotted from the drop.
 // Step colors match the printed guide (Low pink, Medium green, Turbo purple).
 const STEP_COLOR = { Low: "#ee7fac", Medium: "#008a17", Turbo: "#6a4ce2" };
 const STEP_TEXT = { Low: "#3b0a1f", Medium: "#ffffff", Turbo: "#ffffff" };
@@ -12,8 +14,9 @@ const STEPS = ["Low", "Medium", "Turbo"];
 const MODES = [
   { id: "off", label: "Off", hint: "Original 20-minute Y2 timer" },
   { id: "auto", label: "Auto", hint: "Picks the step from duct pressure" },
-  { id: "manual", label: "Manual", hint: "You pick the step" },
 ];
+
+const shortDate = ms => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
 const fmt = (v, d = 2) => (typeof v === "number" ? `${v.toFixed(d)}″` : "—");
 
@@ -82,12 +85,25 @@ function FilterTrend({ days }) {
   const maxY = Math.max(110, ...pts.map(p => p.filterPct));
   const x = i => pad + (i / (pts.length - 1)) * (W - 2 * pad);
   const y = v => H - pad - (v / maxY) * (H - 2 * pad);
+  // A new line starts at each detected filter change (no steep drop drawn).
+  const segments = [];
+  pts.forEach((p, i) => {
+    if (i === 0 || p.filterChanged) segments.push([]);
+    segments[segments.length - 1].push({ ...p, i });
+  });
   return (
     <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} preserveAspectRatio="none" style={{ display: "block", marginTop: 6 }}>
       <line x1={pad} x2={W - pad} y1={y(100)} y2={y(100)} stroke="var(--danger)" strokeDasharray="4 3" strokeWidth={1} />
-      <polyline points={pts.map((p, i) => `${x(i)},${y(p.filterPct)}`).join(" ")} fill="none" stroke="var(--text-primary)" strokeWidth={2} vectorEffect="non-scaling-stroke">
-        <title>Filter % by day</title>
-      </polyline>
+      {pts.map((p, i) => p.filterChanged && (
+        <line key={p.day} x1={x(i)} x2={x(i)} y1={pad} y2={H - pad} stroke="var(--success)" strokeWidth={2} strokeDasharray="3 2" vectorEffect="non-scaling-stroke">
+          <title>New filter detected {p.day}</title>
+        </line>
+      ))}
+      {segments.map(seg => (
+        <polyline key={seg[0].i} points={seg.map(p => `${x(p.i)},${y(p.filterPct)}`).join(" ")} fill="none" stroke="var(--text-primary)" strokeWidth={2} vectorEffect="non-scaling-stroke">
+          <title>Filter % by day</title>
+        </polyline>
+      ))}
     </svg>
   );
 }
@@ -100,7 +116,7 @@ const pillBtn = (active, color, textColor) => ({
 });
 
 export default function StaticPressureCard() {
-  const { state, history, error, setOptions, setBaseline, newFilter } = useStaticPressure();
+  const { state, history, error, setOptions, resetFilter } = useStaticPressure();
   const [showSetup, setShowSetup] = useState(false);
   const [draft, setDraft] = useState({});
 
@@ -117,9 +133,17 @@ export default function StaticPressureCard() {
     setOptions({ [key]: v });
   }
 
-  function confirmNewFilter() {
-    if (window.confirm("New filter in? This resets the gauge to 0% and relearns the clean-filter readings.")) newFilter();
+  function confirmResetFilter() {
+    if (window.confirm("Reset the filter gauge to 0%? Only needed if you swapped a filter that was still nearly clean, or switched to a different kind — normal changes are detected on their own.")) resetFilter();
   }
+
+  const filterLine = filter.note
+    ? filter.note
+    : !filter.installedAt
+      ? "Learning the clean-filter reading from the next few calls"
+      : `In for ${filter.ageDays} day${filter.ageDays === 1 ? "" : "s"}` +
+        (filter.lastChange && !filter.lastChange.manual ? ` · new filter spotted ${shortDate(filter.lastChange.at)}` : "") +
+        (filter.stillLearning.length > 0 ? ` · learning ${filter.stillLearning.join(", ")}` : "");
 
   const inputStyle = {
     width: 64, padding: "0.35rem 0.45rem", textAlign: "center", fontSize: "0.82rem",
@@ -154,17 +178,7 @@ export default function StaticPressureCard() {
 
       {!state.simulated && !state.sensors.tesp.ok && !state.sensors.filter.ok && mode === "off" && (
         <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: 10 }}>
-          Pressure sensors aren't connected yet. Nothing changes on the air handler until you wire them and pick Auto or Manual.
-        </div>
-      )}
-
-      {mode === "manual" && (
-        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 12, fontSize: "0.8rem", color: "var(--text-secondary)" }}>
-          Manual step:
-          {STEPS.map(s => (
-            <button key={s} onClick={() => setOptions({ manualStep: s })}
-              style={pillBtn(state.manualStep === s, STEP_COLOR[s], STEP_TEXT[s])}>{s}</button>
-          ))}
+          Pressure sensors aren't connected yet. Nothing changes on the air handler until you wire them and pick Auto.
         </div>
       )}
 
@@ -208,37 +222,24 @@ export default function StaticPressureCard() {
 
         <Tile title="Filter">
           <FilterGauge pct={filter.pct} />
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
-            <div style={{ fontSize: "0.74rem", color: "var(--text-secondary)", flex: 1 }}>
-              {filter.installedAt
-                ? <>In for {filter.ageDays} day{filter.ageDays === 1 ? "" : "s"}{filter.stillLearning.length > 0 && <> · learning {filter.stillLearning.join(", ")}</>}</>
-                : <>Press after your next filter change</>}
-            </div>
-            <button onClick={confirmNewFilter} style={{
-              display: "flex", alignItems: "center", gap: 5, border: "none", borderRadius: 9, cursor: "pointer",
-              background: "var(--accent)", color: "white", fontWeight: 600, fontSize: "0.75rem", padding: "0.4rem 0.65rem", whiteSpace: "nowrap",
-            }}>
-              <FaCheck size={10} /> New filter
-            </button>
-          </div>
+          <div style={{ fontSize: "0.74rem", color: "var(--text-secondary)", marginTop: 6 }}>{filterLine}</div>
+          <div style={{ fontSize: "0.68rem", color: "var(--text-muted)", marginTop: 2 }}>Filter changes are detected automatically</div>
           <FilterTrend days={history} />
         </Tile>
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 12, fontSize: "0.8rem", color: "var(--text-secondary)" }}>
         <span>
-          Baseline: <b style={{ color: "var(--text-primary)" }}>{baseline.valueIn != null ? fmt(baseline.valueIn) : "not set"}</b>
-          {baseline.setAt && <> · {new Date(baseline.setAt).toLocaleDateString()}</>}
+          Baseline: <b style={{ color: "var(--text-primary)" }}>{baseline.learned ? fmt(baseline.valueIn) : "learning"}</b>
+          {baseline.learned && (
+            <> · from {baseline.samples} all-zone call{baseline.samples === 1 ? "" : "s"}{baseline.updatedAt && <>, updated {shortDate(baseline.updatedAt)}</>}</>
+          )}
         </span>
-        <button onClick={() => setBaseline()} disabled={!baseline.readiness.ok} title={baseline.readiness.reason} style={{
-          border: "none", borderRadius: 9, padding: "0.35rem 0.7rem", fontWeight: 600, fontSize: "0.75rem",
-          cursor: baseline.readiness.ok ? "pointer" : "not-allowed",
-          background: baseline.readiness.ok ? "var(--accent)" : "var(--bg-surface-alt)",
-          color: baseline.readiness.ok ? "white" : "var(--text-muted)",
-        }}>
-          Set baseline
-        </button>
-        <span style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>{baseline.readiness.reason}</span>
+        <span style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
+          {baseline.pending
+            ? `Checking a new value of ${fmt(baseline.pending.valueIn)} (${baseline.pending.count} of 3 calls)`
+            : baseline.learned ? "Keeps itself up to date" : baseline.status}
+        </span>
       </div>
 
       {showSetup && (
@@ -268,6 +269,12 @@ export default function StaticPressureCard() {
               onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} />
             × the new-filter drop
           </label>
+          <button onClick={confirmResetFilter} style={{
+            border: "1px solid var(--border)", borderRadius: 9, padding: "0.3rem 0.65rem", cursor: "pointer",
+            background: "transparent", color: "var(--text-secondary)", fontSize: "0.75rem", fontWeight: 600,
+          }}>
+            Reset filter gauge
+          </button>
           <span>
             Sensor A {state.sensors.tesp.ok ? "OK" : (state.sensors.tesp.lastError || "no data")} (bus {state.sensors.tesp.bus}) ·
             {" "}Sensor B {state.sensors.filter.ok ? "OK" : (state.sensors.filter.lastError || "no data")} (bus {state.sensors.filter.bus})

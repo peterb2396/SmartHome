@@ -25,13 +25,14 @@
  * GET  /thermostat/static-pressure — duct static pressure, fan step, filter gauge
  *                                     (staticPressure.js)
  * GET  /thermostat/static-pressure/history — daily filter % / max TESP / minutes per step
- * POST /thermostat/static-pressure/settings — { mode?, manualStep?, ch23?, maxTespIn?,
+ * POST /thermostat/static-pressure/settings — { mode? ('off' | 'auto'), ch23?, maxTespIn?,
  *                                     filterChangeRatio?, invert?: { tesp?, filter? },
  *                                     password } — restricted like balance below
- * POST /thermostat/static-pressure/baseline — { value?, password } capture the
- *                                     all-zones-on-Turbo duct static now (no value), or
- *                                     set it by hand — restricted
- * POST /thermostat/static-pressure/new-filter — {} anyone: resets the filter gauge
+ * POST /thermostat/static-pressure/baseline — { value?, password } override the
+ *                                     learned baseline by hand, or no value to clear it
+ *                                     and relearn — restricted (normally never needed)
+ * POST /thermostat/static-pressure/new-filter — {} anyone: reset the filter gauge by
+ *                                     hand (filter changes are normally detected)
  *
  * GET  /thermostat/boiler          — the separate gas boiler's state — a
  *                                     distinct hydronic plant, but as of a
@@ -203,7 +204,8 @@ router.post('/thermostat/availability', async (req, res) => {
 // ── Static pressure autopilot + filter gauge (see staticPressure.js) ───────
 // Fan-step mode, Channel 23 and the baseline change how hard the blower
 // pushes, so they get the same one-person restriction as damper balance.
-// "New filter installed" is open to anyone who swaps the filter.
+// The filter-gauge reset is open to anyone (it's only a fallback — filter
+// changes are detected from the pressure drop).
 router.get('/thermostat/static-pressure', (req, res) => {
   res.json(staticPressureSvc.getState());
 });
@@ -217,8 +219,8 @@ router.post('/thermostat/static-pressure/settings', async (req, res) => {
     return res.status(403).json({ ok: false, error: 'Only pete.buo@gmail.com can change fan-step settings.' });
   }
   try {
-    const { mode, manualStep, ch23, maxTespIn, filterChangeRatio, invert } = req.body;
-    await staticPressureSvc.setOptions({ mode, manualStep, ch23, maxTespIn, filterChangeRatio, invert });
+    const { mode, ch23, maxTespIn, filterChangeRatio, invert } = req.body;
+    await staticPressureSvc.setOptions({ mode, ch23, maxTespIn, filterChangeRatio, invert });
     res.json({ ok: true, state: staticPressureSvc.getState() });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });

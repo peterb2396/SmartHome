@@ -53,11 +53,12 @@
  *
  * ── Modes ─────────────────────────────────────────────────────────────────
  *   off     Original behavior: Y2 on thermostat.js's 20-minute stage-2
- *           timer, CH8 never touched. Sensors + filter gauge still run.
- *           The default, so deploying this changes nothing until the
- *           hardware is in and someone opts in.
- *   manual  You pick the step (commissioning, testing). Safety still applies.
+ *           timer, CH8 never touched. Sensors, the filter gauge and
+ *           baseline learning still run. The default, so deploying this
+ *           changes nothing until the hardware is in and someone opts in.
  *   auto    The autopilot below.
+ * There is deliberately no manual step picker: the baseline and the filter
+ * are learned from ordinary calls, so nothing needs a forced step.
  *
  * ── Autopilot rules (cooling) ─────────────────────────────────────────────
  * Every call starts on Low. All readings are 60 s averages. Nothing is
@@ -67,13 +68,40 @@
  *              i.e. the predicted static on the next step stays within
  *              0.05" of the all-zones-on-Turbo baseline B)
  *   step down  if duct static > B + 0.12
- * B is captured once with "Set baseline" (all four zones, Turbo, clean
- * filter). The barometric dump is weighted to open at ≈ B + 0.15 — above
- * both thresholds, so on Medium/Turbo the autopilot backs off before the
- * dump opens; on Low there's nothing lower and the dump takes the excess.
- * Safety (auto AND manual): TESP over maxTespIn (0.80") for 1 min → one
- * step down, capped there for the rest of the call, push alert.
- * Sensor problem in auto → hold Medium (= the old behavior) + fault.
+ * The barometric dump is weighted to open at ≈ B + 0.15 — above both
+ * thresholds, so on Medium/Turbo the autopilot backs off before the dump
+ * opens; on Low there's nothing lower and the dump takes the excess.
+ * Safety: TESP over maxTespIn (0.80") for 1 min → one step down, capped
+ * there for the rest of the call, push alert.
+ * Sensor problem → hold Medium (= the old behavior) + fault.
+ *
+ * ── Baseline B: learned, never entered ────────────────────────────────────
+ * B = duct static with every zone open on Turbo, the least restrictive the
+ * ducts ever get. Any call (off or auto mode) where every zone is calling,
+ * each damper sits at its balance setting, nothing is moving and the step
+ * has been steady 3 + 1 min gives one sample (one per call), on whatever
+ * step it's on: duct static × (Turbo CFM ÷ this step's CFM)² — the same
+ * airflow² rule the step-up check relies on. So it never needs a forced
+ * step, and it keeps learning even if the ducts get tighter than B says.
+ *   first sample             → B
+ *   within 30 % of B         → B moves 25 % of the way toward it (follows
+ *                              small shifts, e.g. heating vs cooling)
+ *   further than 30 % away   → ignored, unless 3 in a row agree with each
+ *                              other: then B jumps there (registers or
+ *                              damper balance changed) + push
+ * Until B exists, auto holds Medium (the old behavior); the first call with
+ * every zone open teaches it, and the rules take over from there.
+ *
+ * ── Filter gauge: learns itself, notices a new filter ─────────────────────
+ * Filter drop depends on airflow, so everything is per step. "New" for a
+ * step = its first steady (4 min, dampers quiet) reading after a filter
+ * change, refined downward for 3 days. % = how far the drop has climbed
+ * from new toward changeRatio × new. A new filter is DETECTED: a steady
+ * reading ≥ 20 % and ≥ 0.02" below the previous call's reading on the same
+ * step, holding 2 min → gauge resets to 0 %, relearns, push. A tube coming
+ * off can't look like that (F off reads higher, R off reads negative). A
+ * filter swapped while still under about a third used is too small a drop
+ * to tell from normal variation; POST /new-filter (gear menu) covers it.
  *
  * Heat-pump heating: DH only matters in cooling, so Low isn't used. The
  * 20-minute stage-2 timer still decides when Y2 is WANTED; in auto mode the
@@ -99,7 +127,7 @@ const STEP_SETTLE_MS = 3 * 60 * 1000;
 const DAMPER_SETTLE_MS = 60 * 1000;
 const HOLD_MS = 2 * 60 * 1000;
 const SAFETY_HOLD_MS = 60 * 1000;
-const FILTER_LEARN_MS = 5 * 60 * 1000;
+const FILTER_LEARN_MS = 4 * 60 * 1000;
 const FILTER_READ_MS = 3 * 60 * 1000;
 const TUBE_CHECK_AFTER_MS = 2 * 60 * 1000;
 
@@ -107,21 +135,35 @@ const UP_MARGIN_IN = 0.05;
 const DOWN_MARGIN_IN = 0.12;
 const DUMP_MARGIN_IN = 0.15;
 const FILTER_AGE_ALERT_DAYS = 90;
+const FILTER_DROP_RATIO = 0.8;     // a new filter reads ≤ 80 % of the last call's drop…
+const FILTER_DROP_MIN_IN = 0.02;   // …and at least this much lower
+const FILTER_REFINE_DAYS = 3;      // "new" numbers can still come down this long after a change
+
+const BASELINE_HOLD_MS = 60 * 1000;   // after a step's 3-min settle, every zone open this long → sample
+const BASELINE_MIN_IN = 0.10;      // plausible range for B (all zones open, scaled to Turbo)
+const BASELINE_MAX_IN = 1.0;
+const BASELINE_FOLLOW = 0.25;      // how far each agreeing sample moves B
+const BASELINE_JUMP = 0.30;        // samples further than this (fraction of B) are held back…
+const BASELINE_CONFIRM = 3;        // …until this many in a row agree with each other
 const HISTORY_DAYS = 400;
 
 const STEPS = ['Low', 'Medium', 'Turbo'];
 
 const DEFAULTS = {
-  mode: 'off',              // 'off' | 'manual' | 'auto'
-  manualStep: 'Medium',
+  mode: 'off',              // 'off' | 'auto'
   ch23: -10,
   maxTespIn: 0.80,
-  baselineIn: null,
-  baselineSetAt: null,
+  baselineIn: null,         // learned — see "Baseline B" above
+  baselineSetAt: null,      // first learned
+  baselineUpdatedAt: null,  // last sample that moved it
+  baselineSamples: 0,
+  baselinePending: null,    // { valueIn, count } — far-off samples waiting to be confirmed
   filter: {
-    installedAt: null,
+    installedAt: null,      // when the current filter was detected (or first seen)
     changeRatio: 2,         // "change when the drop doubles" — adjustable
     newDp: { Low: null, Medium: null, Turbo: null },
+    lastDp: { Low: null, Medium: null, Turbo: null }, // { dp, at } — last steady reading per step from a previous call
+    lastChange: null,       // { at, step, fromIn, toIn } or { at, manual: true }
     alerted80: false,
     alerted100: false,
     alertedAge: false,
@@ -133,15 +175,25 @@ const DEFAULTS = {
 };
 
 // ── Settings ────────────────────────────────────────────────────────────────
+// Newest settings handed to Mongo but not yet written back into the
+// settings cache — read-your-writes, so two saves in one tick can't undo
+// each other. Saves run one at a time in order.
+let unsaved = null;
+let saveChain = Promise.resolve();
+
 function getSettings() {
-  const stored = settingsSvc.get()?.staticPressure || {};
+  const stored = unsaved || settingsSvc.get()?.staticPressure || {};
+  const rest = { ...stored };
+  delete rest.manualStep; // retired with the manual mode
   return {
     ...DEFAULTS,
-    ...stored,
+    ...rest,
+    mode: stored.mode === 'auto' ? 'auto' : 'off', // a stored 'manual' (retired) falls back to off
     filter: {
       ...DEFAULTS.filter,
       ...(stored.filter || {}),
       newDp: { ...DEFAULTS.filter.newDp, ...(stored.filter?.newDp || {}) },
+      lastDp: { ...DEFAULTS.filter.lastDp, ...(stored.filter?.lastDp || {}) },
     },
     sensors: {
       tesp:   { ...DEFAULTS.sensors.tesp,   ...(stored.sensors?.tesp || {}) },
@@ -150,8 +202,15 @@ function getSettings() {
   };
 }
 
-async function saveSettings(next) {
-  await settingsSvc.updateSetting('staticPressure', next);
+function saveSettings(next) {
+  unsaved = next;
+  const write = saveChain.then(() => settingsSvc.updateSetting('staticPressure', next));
+  saveChain = write.catch(() => {}).then(() => { if (unsaved === next) unsaved = null; });
+  return write;
+}
+
+function saveQuietly(next) {
+  saveSettings(next).catch(e => console.error('[StaticPressure] Save failed:', e.message));
 }
 
 function stepCfm(ch23) {
@@ -296,6 +355,8 @@ const ctl = {
   step: null, stepSince: 0, allowed: [],
   upSince: null, downSince: null, safetySince: null, tubeSince: null,
   capIndex: 2, safetyAlerted: false, tubeFault: false,
+  baselineSince: null, baselineTaken: false,
+  callDp: {}, filterDropSince: null,
   reason: 'Idle',
 };
 
@@ -389,10 +450,21 @@ function dampersQuiet(now) {
   return !hvac.dampersBusy && now - (hvac.lastDamperActivityMs || 0) >= DAMPER_SETTLE_MS;
 }
 
+// Zones that aren't fully part of the call right now: not calling, still
+// moving, or short of their own balance setting.
+function zonesNotOpen() {
+  return hvac.zones.filter(z =>
+    !z.calling || z.damperMoving || !((z.damperPercent ?? 0) > 0) ||
+    (z.damperPercent ?? 0) < (z.balancePercent ?? 100) - 2);
+}
+
+function allZonesOpen() {
+  return hvac.zones.length > 0 && zonesNotOpen().length === 0;
+}
+
 // ── Autopilot ───────────────────────────────────────────────────────────────
-function allowedSteps(mode, heating, timerStage2) {
+function allowedSteps(heating, timerStage2) {
   if (!heating) return STEPS.slice();
-  if (mode === 'manual') return ['Medium', 'Turbo'];
   return timerStage2 ? ['Medium', 'Turbo'] : ['Medium'];
 }
 
@@ -433,17 +505,9 @@ function decide(s, now) {
   const sinceStep = now - ctl.stepSince;
 
   // Starting step for a fresh call: Low in cooling, Medium in heating.
-  if (!ctl.step) {
-    const start = s.mode === 'manual' ? s.manualStep : ctl.allowed[0];
-    setStep(clampStep(start, ctl.allowed, ctl.capIndex), now, 'Call started');
-  }
-  if (s.mode === 'manual') {
-    setStep(clampStep(s.manualStep, ctl.allowed, ctl.capIndex), now,
-      ctl.capIndex < 2 && STEPS.indexOf(s.manualStep) > ctl.capIndex ? 'Manual (capped by safety)' : 'Manual');
-  } else {
-    const clamped = clampStep(ctl.step, ctl.allowed, ctl.capIndex);
-    if (clamped !== ctl.step) setStep(clamped, now, 'Step not available right now');
-  }
+  if (!ctl.step) setStep(clampStep(ctl.allowed[0], ctl.allowed, ctl.capIndex), now, 'Call started');
+  const clamped = clampStep(ctl.step, ctl.allowed, ctl.capIndex);
+  if (clamped !== ctl.step) setStep(clamped, now, 'Step not available right now');
 
   // Tube-off check: duct static far below the least it can ever be on this step.
   let tubeProblem = false;
@@ -455,7 +519,7 @@ function decide(s, now) {
   if (tubeProblem) { ctl.tubeSince ??= now; } else { ctl.tubeSince = null; }
   ctl.tubeFault = ctl.tubeSince != null && now - ctl.tubeSince >= HOLD_MS;
 
-  // Safety, both modes: TESP over the limit for a minute → one step down,
+  // Safety: TESP over the limit for a minute → one step down,
   // capped there for the rest of this call.
   if (avg.tespOk && avg.tespIn > s.maxTespIn && sinceStep >= SAFETY_HOLD_MS) {
     ctl.safetySince ??= now;
@@ -478,8 +542,6 @@ function decide(s, now) {
     ctl.safetySince = null;
   }
 
-  if (s.mode !== 'auto') return;
-
   if (!avg.ok || ctl.tubeFault) {
     setStep(clampStep('Medium', ctl.allowed, ctl.capIndex), now,
       ctl.tubeFault ? 'Readings look like a tube is off — holding Medium' : 'No sensor readings — holding Medium');
@@ -487,7 +549,8 @@ function decide(s, now) {
     return;
   }
   if (!th) {
-    setStep(clampStep('Medium', ctl.allowed, ctl.capIndex), now, 'No baseline yet — holding Medium');
+    setStep(clampStep('Medium', ctl.allowed, ctl.capIndex), now,
+      allZonesOpen() ? 'Learning the baseline — every zone open, measuring' : 'Learning the baseline — Medium until a call with every zone open');
     return;
   }
   if (!dampersQuiet(now)) {
@@ -538,7 +601,10 @@ function resolveOutputs({ compressorOn, heating, timerStage2, now = Date.now() }
   accountRuntime(now);
 
   if (!compressorOn) {
-    if (ctl.running) console.log('[StaticPressure] Call ended.');
+    if (ctl.running) {
+      console.log('[StaticPressure] Call ended.');
+      commitCallReadings();
+    }
     ctl.running = false;
     ctl.step = null;
     ctl.reason = 'Idle';
@@ -550,6 +616,7 @@ function resolveOutputs({ compressorOn, heating, timerStage2, now = Date.now() }
       running: true, runningSince: now, step: null, stepSince: now,
       upSince: null, downSince: null, safetySince: null, tubeSince: null,
       capIndex: 2, safetyAlerted: false, tubeFault: false,
+      baselineSince: null, baselineTaken: false, callDp: {}, filterDropSince: null,
     });
   }
   ctl.heating = !!heating;
@@ -558,12 +625,13 @@ function resolveOutputs({ compressorOn, heating, timerStage2, now = Date.now() }
     ctl.allowed = ['Medium', 'Turbo'];
     setStep(timerStage2 ? 'Turbo' : 'Medium', now, 'Autopilot off — 20-minute stage-2 timer');
   } else {
-    ctl.allowed = allowedSteps(s.mode, ctl.heating, timerStage2);
+    ctl.allowed = allowedSteps(ctl.heating, timerStage2);
     decide(s, now);
   }
 
-  updateFilter(s, now);
-  updateFaultAlerts(s, now);
+  updateBaseline(now);
+  updateFilter(now);
+  updateFaultAlerts(getSettings(), now);
   return { y2: ctl.step === 'Turbo', dhCut: ctl.step === 'Low' };
 }
 
@@ -574,39 +642,105 @@ function filterPctFor(s, step, dpIn) {
   return Math.max(0, ((dpIn - n) / (n * (s.filter.changeRatio - 1))) * 100);
 }
 
-function updateFilter(s, now) {
-  if (!ctl.running || !ctl.step || !s.filter.installedAt) return;
+function updateFilter(now) {
+  if (!ctl.running || !ctl.step) return;
   const avg = averages(now);
-  if (!avg.filterOk || ctl.tubeFault) return;
+  if (!avg.filterOk || ctl.tubeFault || !dampersQuiet(now)) { ctl.filterDropSince = null; return; }
   const steady = now - ctl.stepSince;
+  if (steady < FILTER_READ_MS || !(avg.filterIn > 0.01)) return;
 
-  if (s.filter.newDp[ctl.step] == null && steady >= FILTER_LEARN_MS && dampersQuiet(now) && avg.filterIn > 0.01) {
-    const next = { ...s, filter: { ...s.filter, newDp: { ...s.filter.newDp, [ctl.step]: round(avg.filterIn) } } };
-    console.log(`[StaticPressure] Learned new-filter drop on ${ctl.step}: ${avg.filterIn.toFixed(3)}"`);
-    saveSettings(next).catch(e => console.error('[StaticPressure] Save failed:', e.message));
+  const s = getSettings();
+  const f = s.filter;
+  const step = ctl.step;
+  const dp = avg.filterIn;
+
+  // 1) A new filter: clearly below the previous call's reading on this
+  //    same step, and still holding two minutes later.
+  const ref = f.lastDp[step];
+  const oldNew = f.newDp[step];
+  const dropped = ref && ref.dp - dp >= FILTER_DROP_MIN_IN && dp <= FILTER_DROP_RATIO * ref.dp &&
+    !(oldNew > 0 && dp < 0.4 * oldNew); // far below even the last clean filter → suspect the sensor, not a swap
+  if (dropped) {
+    ctl.filterDropSince ??= now;
+    if (now - ctl.filterDropSince >= HOLD_MS) filterChanged(s, step, ref.dp, dp, now);
+    else ctl.filterNote = `Filter drop fell from ${ref.dp.toFixed(2)}" — checking for a new filter`;
+    return;
+  }
+  ctl.filterDropSince = null;
+  ctl.filterNote = null;
+  // Only unsuspicious readings become the next call's reference, so a drop
+  // that a short call couldn't confirm still gets caught next time.
+  ctl.callDp[step] = { dp: round(dp), at: now };
+
+  // 2) Learn this step's clean-filter number (first steady reading), and
+  //    let it come down for a few days after a change.
+  const refining = oldNew > 0 && f.installedAt && now - f.installedAt < FILTER_REFINE_DAYS * 86400000 && dp < oldNew - 0.002;
+  if ((!(oldNew > 0) || refining) && steady >= FILTER_LEARN_MS) {
+    saveQuietly({
+      ...s,
+      filter: { ...f, installedAt: f.installedAt || now, newDp: { ...f.newDp, [step]: round(dp) } },
+    });
+    if (!(oldNew > 0)) console.log(`[StaticPressure] Learned new-filter drop on ${step}: ${dp.toFixed(3)}"`);
     return;
   }
 
-  if (steady < FILTER_READ_MS) return;
-  const pct = filterPctFor(s, ctl.step, avg.filterIn);
+  // 3) The gauge.
+  const pct = filterPctFor(s, step, dp);
   if (pct == null) return;
-  filterStatus = { pct, step: ctl.step, at: now };
+  filterStatus = { pct, step, at: now };
   const day = todayEntry();
   day.filterPct = round(pct, 1);
   historyDirty = true;
 
-  const f = s.filter;
   const flags = {};
   if (pct >= 100 && !f.alerted100) {
     flags.alerted100 = true; flags.alerted80 = true;
-    sendPush(`The air filter is at ${Math.round(pct)}% — time to change it. Press "New filter installed" on the Thermostat page after.`, 'HVAC: Change Filter');
+    sendPush(`The air filter is at ${Math.round(pct)}% — time to change it. The gauge resets on its own when it sees the new one.`, 'HVAC: Change Filter');
   } else if (pct >= 80 && !f.alerted80) {
     flags.alerted80 = true;
     sendPush(`The air filter is at ${Math.round(pct)}%. Good time to order a replacement.`, 'HVAC: Filter Getting Dirty');
   }
-  if (Object.keys(flags).length) {
-    saveSettings({ ...s, filter: { ...f, ...flags } }).catch(e => console.error('[StaticPressure] Save failed:', e.message));
-  }
+  if (Object.keys(flags).length) saveQuietly({ ...s, filter: { ...f, ...flags } });
+}
+
+const NO_STEPS = () => ({ Low: null, Medium: null, Turbo: null });
+
+function filterChanged(s, step, fromIn, toIn, now) {
+  const reading = { dp: round(toIn), at: now };
+  saveQuietly({
+    ...s,
+    filter: {
+      ...s.filter,
+      installedAt: now,
+      newDp: { ...NO_STEPS(), [step]: round(toIn) },
+      lastDp: { ...NO_STEPS(), [step]: reading }, // old-filter readings must not trigger again
+      lastChange: { at: now, step, fromIn: round(fromIn), toIn: round(toIn) },
+      alerted80: false, alerted100: false, alertedAge: false,
+    },
+  });
+  ctl.callDp = { [step]: reading };
+  ctl.filterDropSince = null;
+  ctl.filterNote = null;
+  filterStatus = { pct: 0, step, at: now };
+  const day = todayEntry();
+  day.filterPct = 0;
+  day.filterChanged = true;
+  historyDirty = true;
+  console.log(`[StaticPressure] New filter detected on ${step}: ${fromIn.toFixed(3)}" → ${toIn.toFixed(3)}"`);
+  sendPush(
+    `New filter detected — the pressure drop across it fell from ${fromIn.toFixed(2)}" to ${toIn.toFixed(2)}" on ${step}. ` +
+    'The filter gauge is back to 0%.',
+    'HVAC: New Filter Detected'
+  );
+}
+
+// End of a call: this call's steady readings become the reference the
+// next call compares against.
+function commitCallReadings() {
+  if (!Object.keys(ctl.callDp).length) return;
+  const s = getSettings();
+  saveQuietly({ ...s, filter: { ...s.filter, lastDp: { ...s.filter.lastDp, ...ctl.callDp } } });
+  ctl.callDp = {};
 }
 
 function filterAgeDays(s, now = Date.now()) {
@@ -694,43 +828,90 @@ function getHistory() {
 // ── Commands (API) ──────────────────────────────────────────────────────────
 function baselineReadiness(now = Date.now()) {
   const avg = averages(now);
-  if (!ctl.running) return { ok: false, reason: 'The air handler isn\'t running a call.' };
-  if (ctl.step !== 'Turbo') return { ok: false, reason: 'Switch to Manual → Turbo first.' };
-  if (now - ctl.stepSince < STEP_SETTLE_MS) return { ok: false, reason: `Give Turbo ${Math.ceil((STEP_SETTLE_MS - (now - ctl.stepSince)) / 1000)} s more to settle.` };
+  if (!ctl.running || !ctl.step) return { ok: false, reason: 'Learns during the next call with every zone open.' };
   if (!hvac.zones.length) return { ok: false, reason: 'Waiting for the thermostat loop.' };
-  const notCalling = hvac.zones.filter(z => !z.calling || (z.damperPercent ?? 0) < 90);
-  if (notCalling.length) return { ok: false, reason: `All four zones need to be open. Not open: ${notCalling.map(z => z.label).join(', ')}.` };
-  if (!dampersQuiet(now)) return { ok: false, reason: 'Dampers are still moving.' };
-  if (!avg.ok) return { ok: false, reason: 'Both sensors need a full minute of good readings.' };
-  return { ok: true, reason: `Ready — will save ${avg.ductIn.toFixed(2)}".`, valueIn: avg.ductIn };
+  const notOpen = zonesNotOpen();
+  if (notOpen.length) return { ok: false, reason: `Learns during a call with every zone open (not open now: ${notOpen.map(z => z.label).join(', ')}).` };
+  if (now - ctl.stepSince < STEP_SETTLE_MS) return { ok: false, reason: `Every zone open — letting ${ctl.step} settle.` };
+  if (!dampersQuiet(now)) return { ok: false, reason: 'Every zone open — dampers still moving.' };
+  if (!avg.ok || ctl.tubeFault) return { ok: false, reason: 'Every zone open — waiting for good readings from both sensors.' };
+  const cfm = stepCfm(getSettings().ch23);
+  const valueIn = avg.ductIn * (cfm.Turbo / cfm[ctl.step]) ** 2;
+  return { ok: true, reason: `Every zone open — measuring (${valueIn.toFixed(2)}" scaled to Turbo).`, valueIn };
 }
 
+// Pure: where B goes given one new sample v. Returns the settings patch and
+// what happened ('first' | 'follow' | 'held' | 'moved' | 'rejected').
+function nextBaseline(s, v, now) {
+  const B = s.baselineIn;
+  if (!(v >= BASELINE_MIN_IN && v <= BASELINE_MAX_IN)) return { event: 'rejected', patch: {} };
+  if (typeof B !== 'number') {
+    return { event: 'first', patch: { baselineIn: round(v), baselineSetAt: now, baselineUpdatedAt: now, baselineSamples: 1, baselinePending: null } };
+  }
+  if (Math.abs(v - B) <= BASELINE_JUMP * B) {
+    return { event: 'follow', patch: { baselineIn: round(B + BASELINE_FOLLOW * (v - B)), baselineUpdatedAt: now, baselineSamples: (s.baselineSamples || 1) + 1, baselinePending: null } };
+  }
+  const p = s.baselinePending;
+  const pending = p && Math.abs(v - p.valueIn) <= 0.15 * p.valueIn
+    ? { valueIn: round((p.valueIn * p.count + v) / (p.count + 1)), count: p.count + 1 }
+    : { valueIn: round(v), count: 1 };
+  if (pending.count >= BASELINE_CONFIRM) {
+    return { event: 'moved', patch: { baselineIn: pending.valueIn, baselineUpdatedAt: now, baselineSamples: 1, baselinePending: null } };
+  }
+  return { event: 'held', patch: { baselinePending: pending } };
+}
+
+function updateBaseline(now) {
+  const r = baselineReadiness(now);
+  if (!r.ok) { ctl.baselineSince = null; return; }
+  ctl.baselineSince ??= now;
+  if (ctl.baselineTaken || now - ctl.baselineSince < BASELINE_HOLD_MS) return;
+  ctl.baselineTaken = true; // one sample per call
+
+  const s = getSettings();
+  const was = s.baselineIn;
+  const { event, patch } = nextBaseline(s, r.valueIn, now);
+  console.log(`[StaticPressure] Baseline sample ${r.valueIn.toFixed(3)}" → ${event}${patch.baselineIn != null ? ` (B = ${patch.baselineIn.toFixed(3)}")` : ''}`);
+  if (!Object.keys(patch).length) return;
+  saveQuietly({ ...s, ...patch });
+  if (event === 'moved') { ctl.upSince = null; ctl.downSince = null; } // thresholds jumped — re-time
+  if (event === 'first') {
+    sendPush(
+      `Learned your duct baseline: ${patch.baselineIn.toFixed(2)}" (every zone open, scaled to Turbo).` +
+      (s.mode === 'auto' ? ' The autopilot now picks Low, Medium or Turbo from live pressure.' : ''),
+      'HVAC: Pressure Baseline Learned'
+    );
+  } else if (event === 'moved') {
+    sendPush(
+      `Your duct baseline moved from ${was.toFixed(2)}" to ${patch.baselineIn.toFixed(2)}" over the last ${BASELINE_CONFIRM} all-zone calls. ` +
+      'If you changed registers or damper balance, that explains it.',
+      'HVAC: Pressure Baseline Changed'
+    );
+  }
+}
+
+// By hand from the API: a number sets B, null clears it so it relearns.
 async function setBaseline(value) {
   const s = getSettings();
-  let v;
   if (value === undefined || value === null || value === '') {
-    const r = baselineReadiness();
-    if (!r.ok) throw new Error(r.reason);
-    v = r.valueIn;
-  } else {
-    v = Number(value);
-    if (!Number.isFinite(v) || v < 0.05 || v > 1.5) throw new Error('Baseline must be between 0.05 and 1.5 in. w.c.');
+    await saveSettings({ ...s, baselineIn: null, baselineSetAt: null, baselineUpdatedAt: null, baselineSamples: 0, baselinePending: null });
+    console.log('[StaticPressure] Baseline cleared — will relearn.');
+    return;
   }
-  await saveSettings({ ...s, baselineIn: round(v), baselineSetAt: Date.now() });
+  const v = Number(value);
+  if (!Number.isFinite(v) || v < 0.05 || v > 1.5) throw new Error('Baseline must be between 0.05 and 1.5 in. w.c.');
+  const now = Date.now();
+  await saveSettings({ ...s, baselineIn: round(v), baselineSetAt: s.baselineSetAt || now, baselineUpdatedAt: now, baselineSamples: 1, baselinePending: null });
   ctl.upSince = null; ctl.downSince = null;
-  console.log(`[StaticPressure] Baseline set to ${v.toFixed(3)}"`);
+  console.log(`[StaticPressure] Baseline set by hand to ${v.toFixed(3)}"`);
 }
 
 async function setOptions(patch) {
   const s = getSettings();
   const next = { ...s };
   if (patch.mode !== undefined) {
-    if (!['off', 'manual', 'auto'].includes(patch.mode)) throw new Error("mode must be 'off', 'manual' or 'auto'");
+    if (!['off', 'auto'].includes(patch.mode)) throw new Error("mode must be 'off' or 'auto'");
     next.mode = patch.mode;
-  }
-  if (patch.manualStep !== undefined) {
-    if (!STEPS.includes(patch.manualStep)) throw new Error('manualStep must be Low, Medium or Turbo');
-    next.manualStep = patch.manualStep;
   }
   if (patch.ch23 !== undefined) {
     const n = Number(patch.ch23);
@@ -759,19 +940,26 @@ async function setOptions(patch) {
   await saveSettings(next);
 }
 
+// Fallback for a swap the pressure can't show (filter changed while still
+// nearly clean, or a different filter type) — normally detected by itself.
 async function resetFilter() {
   const s = getSettings();
+  const now = Date.now();
   await saveSettings({
     ...s,
     filter: {
       ...s.filter,
-      installedAt: Date.now(),
-      newDp: { Low: null, Medium: null, Turbo: null },
+      installedAt: now,
+      newDp: NO_STEPS(),
+      lastDp: NO_STEPS(),
+      lastChange: { at: now, manual: true },
       alerted80: false, alerted100: false, alertedAge: false,
     },
   });
-  filterStatus = { pct: 0, step: null, at: Date.now() };
-  console.log('[StaticPressure] New filter installed — relearning clean-filter readings.');
+  ctl.callDp = {};
+  ctl.filterDropSince = null;
+  filterStatus = { pct: 0, step: null, at: now };
+  console.log('[StaticPressure] Filter gauge reset by hand — relearning clean-filter readings.');
 }
 
 // ── State for the web app ───────────────────────────────────────────────────
@@ -784,7 +972,6 @@ function getState() {
   const age = filterAgeDays(s, now);
   return {
     mode: s.mode,
-    manualStep: s.manualStep,
     ch23: s.ch23,
     maxTespIn: s.maxTespIn,
     simulated: SIM,
@@ -802,7 +989,15 @@ function getState() {
     cappedBySafety: ctl.running && ctl.capIndex < 2,
     cfm,
     currentCfm: ctl.step ? cfm[ctl.step] : 0,
-    baseline: { valueIn: s.baselineIn, setAt: s.baselineSetAt, readiness: baselineReadiness(now) },
+    baseline: {
+      valueIn: s.baselineIn,
+      learned: typeof s.baselineIn === 'number',
+      setAt: s.baselineSetAt,
+      updatedAt: s.baselineUpdatedAt,
+      samples: s.baselineSamples,
+      pending: s.baselinePending,
+      status: baselineReadiness(now).reason,
+    },
     thresholds: th && {
       upFromLowIn: round(th.upFromLowIn), upFromMediumIn: round(th.upFromMediumIn),
       downAboveIn: round(th.downAboveIn), dumpTargetIn: round(th.dumpTargetIn),
@@ -816,6 +1011,8 @@ function getState() {
       pctAt: filterStatus.at || null,
       pctStep: filterStatus.step,
       stillLearning: STEPS.filter(st => s.filter.newDp[st] == null),
+      lastChange: s.filter.lastChange,
+      note: ctl.filterNote || null,
     },
     zonesOpen: hvac.zones.filter(z => z.calling && (z.damperPercent ?? 0) > 0).map(z => z.label),
     dampersSettled: dampersQuiet(now),
@@ -853,5 +1050,5 @@ module.exports = {
   resetFilter,
   STEPS,
   // Test hooks — let a script feed readings and a clock without hardware.
-  _test: { pushSample, ctl, crc8, thresholdsFor, stepCfm, averages, samples },
+  _test: { pushSample, ctl, crc8, thresholdsFor, stepCfm, averages, samples, nextBaseline, getSettings },
 };
