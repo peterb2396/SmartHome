@@ -1,6 +1,8 @@
 import api from "./axios";
 
 const token = () => localStorage.getItem("token");
+// For logged-in-only routes — see server/api/requireUser.js.
+const authHeader = () => ({ headers: { Authorization: `Bearer ${token()}` } });
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 export const logOrReg   = (email, password, device) => api.post("/log-or-reg", { email, password, device });
@@ -10,10 +12,9 @@ export const setNewPassword = (resetCode, pass, email) => api.post("/setNewPassw
 export const getUser    = (user_id) => api.post("/user", { user_id });
 
 // ── Settings ─────────────────────────────────────────────────────────────────
-// Logged-in only — see server/api/misc.js's requireUser().
-export const getSettings    = () => api.get("/settings", { headers: { Authorization: `Bearer ${token()}` } });
-export const putSetting     = (key, value) => api.post("/settings", { key, value }, { headers: { Authorization: `Bearer ${token()}` } });
-export const getUsers       = () => api.get("/users", { headers: { Authorization: `Bearer ${token()}` } });
+export const getSettings    = () => api.get("/settings", authHeader());
+export const putSetting     = (key, value) => api.post("/settings", { key, value }, authHeader());
+export const getUsers       = () => api.get("/users", authHeader());
 
 // ── Devices / Lights (SmartThings — smart plugs / appliances only now) ───────
 export const listDevices    = () => api.get("/list-devices");
@@ -89,30 +90,30 @@ export const setLaundryThreshold = (lintThreshold) => api.post("/laundry/thresho
 export const resetLaundry        = () => api.post("/laundry/reset");
 
 // ── Console ──────────────────────────────────────────────────────────────────
-export const getConsoleNodes    = () => api.get("/console/nodes");
-export const configureConsoleNode = (uniqueId, body) => api.post(`/console/nodes/${uniqueId}/configure`, body);
-export const deleteConsoleNode  = (uniqueId) => api.delete(`/console/nodes/${uniqueId}`);
-export const getMonitorZones    = () => api.get("/console/monitor-zones");
+export const getConsoleNodes    = () => api.get("/console/nodes", authHeader());
+export const configureConsoleNode = (uniqueId, body) => api.post(`/console/nodes/${uniqueId}/configure`, body, authHeader());
+export const deleteConsoleNode  = (uniqueId) => api.delete(`/console/nodes/${uniqueId}`, authHeader());
+export const getMonitorZones    = () => api.get("/console/monitor-zones", authHeader());
 export const getRecentLogs      = () => api.get("/console/logs/recent", { headers: { Authorization: `Bearer ${token()}` } });
 export const logsStreamUrl      = () => `${api.defaults.baseURL}/console/logs/stream?token=${encodeURIComponent(token() || "")}`;
-export const getGpioMap         = () => api.get("/console/gpio-map");
-export const upsertGpioPin      = (pin) => api.post("/console/gpio-map", pin);
-export const deleteGpioPin      = (pin) => api.delete(`/console/gpio-map/${pin}`);
-export const getRelayMap        = () => api.get("/console/relay-map");
-export const upsertRelay        = (relay) => api.post("/console/relay-map", relay);
-export const deleteRelay        = (address, channel) => api.delete(`/console/relay-map/${address}/${channel}`);
-export const getConsoleFaults   = () => api.get("/console/faults");
+export const getGpioMap         = () => api.get("/console/gpio-map", authHeader());
+export const upsertGpioPin      = (pin) => api.post("/console/gpio-map", pin, authHeader());
+export const deleteGpioPin      = (pin) => api.delete(`/console/gpio-map/${pin}`, authHeader());
+export const getRelayMap        = () => api.get("/console/relay-map", authHeader());
+export const upsertRelay        = (relay) => api.post("/console/relay-map", relay, authHeader());
+export const deleteRelay        = (address, channel) => api.delete(`/console/relay-map/${address}/${channel}`, authHeader());
+export const getConsoleFaults   = () => api.get("/console/faults", authHeader());
 
 // Remote firmware update (RP2040 nodes) — see server/services/rs485.js's
 // header for the wire protocol and server/services/firmwareUpdate.js for
 // the storage/orchestration this drives. Images upload as base64 (see
 // firmwareUpdate.js's comment on why — reuses the existing JSON body
 // limit rather than adding a raw-upload dependency).
-export const getFirmwareList    = () => api.get("/console/firmware");
-export const uploadFirmware     = (filename, dataBase64) => api.post("/console/firmware", { filename, dataBase64 });
-export const deleteFirmwareFile = (filename) => api.delete(`/console/firmware/${filename}`);
-export const flashNode          = (uniqueId, filename) => api.post(`/console/nodes/${uniqueId}/flash`, { filename });
-export const getFlashStatus     = (uniqueId) => api.get(`/console/nodes/${uniqueId}/flash-status`);
+export const getFirmwareList    = () => api.get("/console/firmware", authHeader());
+export const uploadFirmware     = (filename, dataBase64) => api.post("/console/firmware", { filename, dataBase64 }, authHeader());
+export const deleteFirmwareFile = (filename) => api.delete(`/console/firmware/${filename}`, authHeader());
+export const flashNode          = (uniqueId, filename) => api.post(`/console/nodes/${uniqueId}/flash`, { filename }, authHeader());
+export const getFlashStatus     = (uniqueId) => api.get(`/console/nodes/${uniqueId}/flash-status`, authHeader());
 
 // Restarts the whole server process (pm2) — restricted server-side to
 // pete.buo@gmail.com, see server/api/console.js's isAuthorizedUser().

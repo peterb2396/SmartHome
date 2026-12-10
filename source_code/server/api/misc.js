@@ -12,19 +12,9 @@
 const router      = require('express').Router();
 const User        = require('../db/userModel');
 const settingsSvc = require('../services/settings');
-const lightsSvc   = require('../services/lights');
-
-// Logged-in users only: settings hold the registration whitelist, who's
-// home and every schedule, and writing them could add anyone to the
-// whitelist. The token is the one the app keeps after login (what /lights
-// takes as its password), sent as a Bearer header since a GET has no body.
-async function requireUser(req, res, next) {
-  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-  if (!token || !await lightsSvc.validatePassword(token)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  next();
-}
+// /users and /settings: settings hold the registration whitelist, who's home
+// and every schedule, and writing them could add anyone to the whitelist.
+const requireUser = require('./requireUser');
 
 router.get('/', (req, res) => res.send(process.env.APP_NAME));
 

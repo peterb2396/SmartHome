@@ -22,6 +22,10 @@
  * POST   /console/restart                 — { password } restarts the whole server process via pm2 —
  *                                            restricted to pete.buo@gmail.com only, see isAuthorizedUser() below
  *
+ * Every route is logged-in only (requireUser) EXCEPT the two the wall dials
+ * call over WiFi with no login — dial-firmware/latest and firmware/:filename/raw
+ * — and restart, which has its own stricter one-person check.
+ *
  * Pinned-camera state deliberately has no dedicated route here — it's
  * stored under the existing generic `/settings` key `console`
  * (`{pinnedCameraIds}`), same as every other per-feature settings blob.
@@ -36,6 +40,7 @@ const relayMap = require('../services/relayMap');
 const faultsSvc = require('../services/faults');
 const firmwareSvc = require('../services/firmwareUpdate');
 const User = require('../db/userModel');
+const requireUser = require('./requireUser');
 
 // Restarting the whole server process is disruptive to everyone using the
 // app at that moment, so — same convention as thermostat.js's balance/
@@ -54,11 +59,11 @@ async function isAuthorizedUser(password) {
   }
 }
 
-router.get('/console/nodes', (req, res) => {
+router.get('/console/nodes', requireUser, (req, res) => {
   res.json(nodeRegistry.getState());
 });
 
-router.post('/console/nodes/:uniqueId/configure', async (req, res) => {
+router.post('/console/nodes/:uniqueId/configure', requireUser, async (req, res) => {
   try {
     const { name, kind, zoneId, soundZoneId, hasDial, sensors, sensorWeight } = req.body;
     await nodeRegistry.configureNode(req.params.uniqueId, { name, kind, zoneId, soundZoneId, hasDial, sensors, sensorWeight });
@@ -68,7 +73,7 @@ router.post('/console/nodes/:uniqueId/configure', async (req, res) => {
   }
 });
 
-router.delete('/console/nodes/:uniqueId', async (req, res) => {
+router.delete('/console/nodes/:uniqueId', requireUser, async (req, res) => {
   try {
     await nodeRegistry.removeNode(req.params.uniqueId);
     res.json({ ok: true, state: nodeRegistry.getState() });
@@ -77,15 +82,15 @@ router.delete('/console/nodes/:uniqueId', async (req, res) => {
   }
 });
 
-router.get('/console/monitor-zones', (req, res) => {
+router.get('/console/monitor-zones', requireUser, (req, res) => {
   res.json(monitorZones.getState());
 });
 
-router.get('/console/gpio-map', (req, res) => {
+router.get('/console/gpio-map', requireUser, (req, res) => {
   res.json(gpioMap.getState());
 });
 
-router.post('/console/gpio-map', async (req, res) => {
+router.post('/console/gpio-map', requireUser, async (req, res) => {
   try {
     const { pin, label, direction, group, notes } = req.body;
     await gpioMap.upsertPin({ pin: Number(pin), label, direction, group, notes });
@@ -95,7 +100,7 @@ router.post('/console/gpio-map', async (req, res) => {
   }
 });
 
-router.delete('/console/gpio-map/:pin', async (req, res) => {
+router.delete('/console/gpio-map/:pin', requireUser, async (req, res) => {
   try {
     await gpioMap.removePin(Number(req.params.pin));
     res.json({ ok: true, state: gpioMap.getState() });
@@ -104,11 +109,11 @@ router.delete('/console/gpio-map/:pin', async (req, res) => {
   }
 });
 
-router.get('/console/relay-map', (req, res) => {
+router.get('/console/relay-map', requireUser, (req, res) => {
   res.json(relayMap.getState());
 });
 
-router.post('/console/relay-map', async (req, res) => {
+router.post('/console/relay-map', requireUser, async (req, res) => {
   try {
     const { address, channel, label, notes } = req.body;
     await relayMap.upsertRelay({ address: Number(address), channel: Number(channel), label, notes });
@@ -118,7 +123,7 @@ router.post('/console/relay-map', async (req, res) => {
   }
 });
 
-router.delete('/console/relay-map/:address/:channel', async (req, res) => {
+router.delete('/console/relay-map/:address/:channel', requireUser, async (req, res) => {
   try {
     await relayMap.removeRelay(Number(req.params.address), Number(req.params.channel));
     res.json({ ok: true, state: relayMap.getState() });
@@ -127,18 +132,18 @@ router.delete('/console/relay-map/:address/:channel', async (req, res) => {
   }
 });
 
-router.get('/console/faults', (req, res) => {
+router.get('/console/faults', requireUser, (req, res) => {
   res.json({ faults: faultsSvc.getFaults() });
 });
 
-router.get('/console/firmware', (req, res) => {
+router.get('/console/firmware', requireUser, (req, res) => {
   res.json(firmwareSvc.listFirmware());
 });
 
 // dataBase64 rather than a raw multipart upload — these are at most a few
 // hundred KB, well inside the app's existing 50mb JSON body limit, so this
 // avoids adding a raw-upload dependency for a rarely-used admin action.
-router.post('/console/firmware', (req, res) => {
+router.post('/console/firmware', requireUser, (req, res) => {
   try {
     const { filename, dataBase64 } = req.body;
     if (!filename || !dataBase64) throw new Error('filename and dataBase64 are required');
@@ -149,7 +154,7 @@ router.post('/console/firmware', (req, res) => {
   }
 });
 
-router.delete('/console/firmware/:filename', (req, res) => {
+router.delete('/console/firmware/:filename', requireUser, (req, res) => {
   try {
     firmwareSvc.deleteFirmware(req.params.filename);
     res.json({ ok: true, firmware: firmwareSvc.listFirmware() });
@@ -164,7 +169,7 @@ router.delete('/console/firmware/:filename', (req, res) => {
 // unknown node, already in progress all land here as a normal 400) then
 // lets the actual transfer run in the background. The client polls
 // flash-status below for progress.
-router.post('/console/nodes/:uniqueId/flash', (req, res) => {
+router.post('/console/nodes/:uniqueId/flash', requireUser, (req, res) => {
   try {
     const { filename } = req.body;
     if (!filename) throw new Error('filename is required');
@@ -175,7 +180,7 @@ router.post('/console/nodes/:uniqueId/flash', (req, res) => {
   }
 });
 
-router.get('/console/nodes/:uniqueId/flash-status', (req, res) => {
+router.get('/console/nodes/:uniqueId/flash-status', requireUser, (req, res) => {
   res.json(firmwareSvc.getFlashStatus(req.params.uniqueId));
 });
 
