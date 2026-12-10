@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useThermostat } from "./useThermostat";
 import { useDevices } from "./useDevices";
 import { getConsoleNodes, getMonitorZones, getCameras, getConsoleFaults, getSound } from "../api";
+import { deviceKind } from "../utils";
 
 const POLL_MS = 15000;
 
@@ -45,7 +46,7 @@ export function useConsole() {
 
   const zones = thermostat.state?.zones ?? [];
 
-  const lightDevices = devices.filter(d => d.name?.toLowerCase().startsWith("c2c") && !d.name.toLowerCase().includes("switch"));
+  const lightDevices = devices.filter(d => deviceKind(d) === "light");
   const lightsOn = lightDevices.filter(d => {
     const main = d.status?.components?.main || {};
     return main.switch?.switch?.value === "on" || (main.switchLevel?.level?.value ?? 0) > 0;

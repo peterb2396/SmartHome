@@ -20,6 +20,18 @@ export const formatRelativeTime = (isoString) => {
   return `${Math.floor(secs / 3600)}h ago`;
 };
 
+// What a SmartThings device is: "light" (lights, on/off switches, fans),
+// "plug", "appliance", or null. Goes by SmartThings' own device type, not
+// the driver name — a Lutron on/off switch and a Tuya smart plug are both
+// "c2c-switch"; only ocfDeviceType/category tells them apart.
+export function deviceKind(d) {
+  if (d.manufacturerName?.toLowerCase().includes("samsung")) return "appliance";
+  const category = d.components?.find(c => c.id === "main")?.categories?.[0]?.name;
+  if (d.ocfDeviceType === "oic.d.smartplug" || category === "SmartPlug") return "plug";
+  if (d.name?.toLowerCase().startsWith("c2c")) return "light";
+  return null;
+}
+
 export function formatOperatingState(operatingStateObj) {
   if (!operatingStateObj?.operatingState) return null;
   const { value, timestamp } = operatingStateObj.operatingState;

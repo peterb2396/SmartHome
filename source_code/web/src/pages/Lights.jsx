@@ -3,7 +3,7 @@ import { FaLightbulb, FaTv, FaPlug } from "react-icons/fa";
 import { useDevices }  from "../hooks/useDevices";
 import { useSettings } from "../hooks/useSettings";
 import { usePlugSchedules } from "../hooks/usePlugSchedules";
-import { formatOperatingState, recordLightUsage } from "../utils";
+import { deviceKind, formatOperatingState, recordLightUsage } from "../utils";
 import LightCard            from "../components/LightCard";
 import LightSettingsModal   from "../components/LightSettingsModal";
 import PlugCard             from "../components/PlugCard";
@@ -37,7 +37,7 @@ export default function Lights() {
       const existing = settings.lights || {};
       const merged   = { ...existing };
       devices
-        .filter(d => d.name?.toLowerCase().startsWith("c2c") && !d.name.toLowerCase().includes("switch"))
+        .filter(d => deviceKind(d) === "light")
         .forEach(d => {
           if (!merged[d.deviceId]) {
             merged[d.deviceId] = {
@@ -58,13 +58,10 @@ export default function Lights() {
 
   const trackedToggle = (id, on, level) => { recordLightUsage(settings, updateSetting, id); setDeviceState(id, on, level); };
 
-  // Device classification — appliances/plugs distinguished by manufacturerName
-  // (the real field SmartThings returns; deviceTypeName doesn't exist on the
-  // API response and was always empty).
-  const isSamsung         = d => d.manufacturerName?.toLowerCase().includes("samsung");
-  const lightsDevices     = devices.filter(d => d.name?.toLowerCase().startsWith("c2c") && !d.name.toLowerCase().includes("switch"));
-  const appliancesDevices = devices.filter(d => isSamsung(d));
-  const plugsDevices      = devices.filter(d => !isSamsung(d) && d.name?.toLowerCase().includes("switch"));
+  // See deviceKind() for how lights, plugs and appliances are told apart.
+  const lightsDevices     = devices.filter(d => deviceKind(d) === "light");
+  const appliancesDevices = devices.filter(d => deviceKind(d) === "appliance");
+  const plugsDevices      = devices.filter(d => deviceKind(d) === "plug");
 
   const lightsByRoom = lightsDevices.reduce((acc, d) => {
     const room = settings.lights?.[d.deviceId]?.room?.trim() || "Uncategorized";

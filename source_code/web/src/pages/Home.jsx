@@ -5,7 +5,7 @@ import { useSettings } from "../hooks/useSettings";
 import { useCar }      from "../hooks/useCar";
 import { useThermostat } from "../hooks/useThermostat";
 import { useBoiler }   from "../hooks/useBoiler";
-import { recordLightUsage } from "../utils";
+import { deviceKind, recordLightUsage } from "../utils";
 import LightCard    from "../components/LightCard";
 import CarControls  from "../components/CarControls";
 import Spinner      from "../components/Spinner";
@@ -132,7 +132,7 @@ export default function Home() {
   const { settings, updateSetting } = useSettings();
   const car = useCar();
 
-  const lightsDevices = devices.filter(d => d.name?.toLowerCase().startsWith("c2c") && !d.name.toLowerCase().includes("switch"));
+  const lightsDevices = devices.filter(d => deviceKind(d) === "light");
   const lightsOnCount = lightsDevices.filter(d => d.status?.components?.main?.switch?.switch?.value === "on").length;
 
   const usage = settings.lightUsage || {};

@@ -43,9 +43,7 @@ export function useDevices() {
     pausePolling();
     setDevices(prev => prev.map(d => {
       if (d.deviceId !== deviceId) return d;
-      const isFan  = d.name?.toLowerCase().includes("fan");
-      const isPlug = d.name?.toLowerCase().includes("c2c-switch");
-      const main   = d.status?.components?.main || {};
+      const main = d.status?.components?.main || {};
       return {
         ...d,
         status: {
@@ -55,11 +53,13 @@ export function useDevices() {
             main: {
               ...main,
               switch: { switch: { value: on ? "on" : "off" } },
-              ...(!isPlug
-                ? isFan
-                  ? { fanSpeed: { fanSpeed: { value: on ? level : 0 } } }
-                  : { switchLevel: { level: { value: on ? level : 0 } } }
-                : {}),
+              // Only a level the device actually has — plugs and on/off
+              // switches (both "c2c-switch") have neither.
+              ...(main.fanSpeed
+                ? { fanSpeed: { fanSpeed: { value: on ? level : 0 } } }
+                : main.switchLevel
+                  ? { switchLevel: { level: { value: on ? level : 0 } } }
+                  : {}),
             },
           },
         },

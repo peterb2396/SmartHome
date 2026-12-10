@@ -8,14 +8,17 @@ export default function LightCard({ device, onToggle, onPreview, onCommit, onSet
   const brightness = main.switchLevel?.level?.value ?? 0;
   const speedVal   = main.fanSpeed?.fanSpeed?.value ?? 0;
   const isOn       = main.switch?.switch?.value === "on" || brightness > 0;
+  const isDimmer   = !!main.switchLevel; // false for on/off-only switches
   const speedLabels = ["Off", "Low", "Medium", "High", "Max"];
   const sliderVal  = isFan ? speedVal : brightness;
   const maxVal     = isFan ? 4 : 100;
+  // No level for an on/off switch — a setLevel it doesn't support would fail the whole command.
+  const toggleLevel = isFan ? speedVal : isDimmer ? brightness || 100 : null;
 
   const statusText = isOffline
     ? "Offline"
     : isOn
-      ? isFan ? `${speedLabels[speedVal] ?? "?"} speed` : `${brightness}%`
+      ? isFan ? `${speedLabels[speedVal] ?? "?"} speed` : isDimmer ? `${brightness}%` : "On"
       : "Off";
 
   return (
@@ -41,7 +44,7 @@ export default function LightCard({ device, onToggle, onPreview, onCommit, onSet
         <div style={{ padding: "1.25rem" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: 12 }}>
             <div
-              onClick={() => onToggle(device.deviceId, !isOn, isFan ? speedVal : brightness || 100)}
+              onClick={() => onToggle(device.deviceId, !isOn, toggleLevel)}
               style={{
                 width: 44, height: 44, borderRadius: 10, display: "flex",
                 alignItems: "center", justifyContent: "center", fontSize: "1.15rem",
