@@ -34,11 +34,9 @@ async function sendCode(user, device) {
   }, { new: true });
 
   const ok = await sendMail(
-    process.env.MAILER_USER,
     user.email,
     `${code} is your ${APP_NAME()} confirmation code`,
-    `A new device was used to log in. If this was you, enter ${code} in the app.`,
-    process.env.MAILER_PASS
+    `A new device was used to log in. If this was you, enter ${code} in the app.`
   );
 
   if (!ok) throw new Error('Could not send confirmation email.');
@@ -163,11 +161,9 @@ router.post('/resetPassword', async (req, res) => {
   const code = Math.floor(Math.random() * 90000) + 10000;
   await User.findOneAndUpdate({ email: req.body.email }, { $set: { code } });
   const ok = await sendMail(
-    process.env.MAILER_USER,
     req.body.email,
     `${code} is your ${APP_NAME()} confirmation code`,
-    `A password reset was requested. If this was you, enter ${code} in the app.`,
-    process.env.MAILER_PASS
+    `A password reset was requested. If this was you, enter ${code} in the app.`
   );
   ok
     ? res.status(200).json({ message: 'Sent code!' })
@@ -238,11 +234,9 @@ router.post('/deleteAccount', async (req, res) => {
 
 router.post('/contact', async (req, res) => {
   const ok = await sendMail(
-    process.env.MAILER_USER,
-    process.env.MAILER_USER,
+    process.env.ADMIN_EMAIL,
     `${APP_NAME()} Support`,
-    `${req.body.msg}\n\nfrom ${req.body.email} (${req.body.uid})`,
-    process.env.MAILER_PASS
+    `${req.body.msg}\n\nfrom ${req.body.email} (${req.body.uid})`
   );
   ok ? res.status(200).send('Success') : res.status(500).send('Error');
 });

@@ -7,13 +7,11 @@
  * GET  /users         List users
  * GET  /settings      Get settings (tokens stripped)
  * POST /settings      Update a setting
- * POST /sendMail      Send email via API
  */
 
 const router      = require('express').Router();
 const User        = require('../db/userModel');
 const settingsSvc = require('../services/settings');
-const { sendMail } = require('../services/mail');
 
 router.get('/', (req, res) => res.send(process.env.APP_NAME));
 
@@ -54,19 +52,6 @@ router.post('/settings', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-});
-
-// ── Mail ──────────────────────────────────────────────────────────────────────────
-
-router.post('/sendMail', async (req, res) => {
-  const { from, to, subject, text, password } = req.body;
-  if (!from || !to || !subject || !text || !password) {
-    return res.status(400).json({ error: 'Missing required fields' });
-  }
-  const ok = await sendMail(from, to, subject, text, password);
-  ok
-    ? res.json({ success: true })
-    : res.status(500).json({ error: 'Failed to send email' });
 });
 
 module.exports = router;
