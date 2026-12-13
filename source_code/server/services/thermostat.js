@@ -156,7 +156,7 @@ const CRON_OPTS = { scheduled: true, timezone: astro.TZ };
 // heat<->cool ping-pong (see climateGate.js for what actually prevents
 // that). This is just how close to the number the room has to get before
 // something bothers to run.
-const DEADBAND_F = 1.5;          // hysteresis
+const DEADBAND_F = 1.0;          // hysteresis
 const TICK_MS = 30000;           // control loop cadence
 
 // ── Hard safety floor/ceiling ─────────────────────────────────────────────────
@@ -1316,4 +1316,6 @@ module.exports = {
   getActiveSystem,
   getSettings,
   ZONES,
+  TARGET_MIN_F,
+  TARGET_MAX_F,
 };

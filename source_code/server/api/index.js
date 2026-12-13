@@ -36,6 +36,8 @@ const soundRoutes       = require('./sound');
 const lutronRoutes      = require('./lutron');
 const laundryRoutes     = require('./laundry');
 const deviceScheduleRoutes = require('./deviceSchedules');
+const alexaRoutes       = require('./alexa');
+const garageDoorRoutes  = require('./garageDoors');
 
 // Installed synchronously, before anything else logs, so the Console
 // terminal's history starts from the very first boot message.
@@ -87,5 +89,7 @@ router.use(soundRoutes);
 router.use(lutronRoutes);
 router.use(laundryRoutes);
 router.use(deviceScheduleRoutes);
+router.use(alexaRoutes);
+router.use(garageDoorRoutes);
 
 module.exports = router;
