@@ -178,24 +178,12 @@ const TARGET_MAX_F = 75;
 // Each is a daisy-chained XL9535/PCA9535-compatible 8-channel board (see
 // i2cRelay.js) — address set via that board's A0-A2 jumpers (0x20 default,
 // no jumpers bridged). Confirmed via i2cdetect against real hardware.
-const DAMPER_BOARD = 0x20;
 const AIR_HANDLER_BOARD = 0x21;
 
 // ── Zone / damper configuration ──────────────────────────────────────────────
-// tempSensor is fed by that zone's RS485 node (rs485.js writes
-// `temp-<zoneId>` once the node is configured on the Console's node
-// registry with matching zoneId). openCh/closeCh are DAMPER_BOARD channel
-// indexes (0-7) — order matches the physical board's left-to-right wiring.
-// fullTravelSeconds is that zone's motor spec for a complete 0→100% sweep
-// (60±0.5s nominal); tune per zone here if real motors/manufacturing
-// variance calls for it — this is a hardware constant, not a runtime
-// setting, same as openCh/closeCh.
-const ZONES = [
-  { id: 'primary-suite', label: 'Primary Suite', tempSensor: 'temp-primary-suite', openCh: 0, closeCh: 1, fullTravelSeconds: 61 },
-  { id: 'upstairs',      label: 'Upstairs',       tempSensor: 'temp-upstairs',      openCh: 2, closeCh: 3, fullTravelSeconds: 61 },
-  { id: 'downstairs',    label: 'Downstairs',     tempSensor: 'temp-downstairs',    openCh: 4, closeCh: 5, fullTravelSeconds: 61 },
-  { id: 'office',        label: 'Office',         tempSensor: 'temp-office',        openCh: 6, closeCh: 7, fullTravelSeconds: 61 },
-];
+// DAMPER_BOARD and ZONES (channels, sensors, stroke times) live in
+// hvacZones.js, shared with the damper bench test (scripts/damper-test.js).
+const { DAMPER_BOARD, ZONES } = require('./hvacZones');
 
 
 // ── Air handler wire-color -> function map (AIR_HANDLER_BOARD channels) ─────
