@@ -30,29 +30,40 @@ const ENV_RANGES = {
   // meant a push notification per flip. See classifyEnv()'s own comment
   // for how this is applied.
   humidity: { warnLow: 30, warnHigh: 50, hysteresis: 2 },  // %RH
-  co2:      { warn: 1000, danger: 2000 },   // ppm
+  // co2 was 1000/2000, which an occupied bedroom with the door shut passes
+  // most nights, so every night brought alerts while people slept. 2000 is
+  // where indoor-air guidance (e.g. Germany's UBA) calls air unacceptable
+  // and wants ventilation; 5000 is the 8-hour workplace exposure limit, and
+  // in a house means something's actually wrong. Same hysteresis idea as
+  // humidity: a tier, once reached, holds until the reading drops 200 ppm
+  // below its line, so a room sitting at ~2000 all night can't flap
+  // warn/ok/warn and push on every flip (the SCD41 reads ±~140 ppm there).
+  co2:      { warn: 2000, danger: 5000, hysteresis: 200 },   // ppm
   voc:      { warn: 50, danger: 25 },       // 0-100 heuristic score, higher = cleaner (see rs485_node/src/modules/ClimateSensors.h)
 };
 
-// `wasWarn` — this type's PREVIOUS status for the same zone, if the
+// `previous` — this type's PREVIOUS status for the same zone, if the
 // caller is tracking one (see readEnvironment()'s own comment) — lets
-// humidity apply the hysteresis band above: already-'warn' uses the
-// tighter inner thresholds to decide whether it's really cleared yet,
-// everything else (first reading, or already 'ok') uses the plain
-// 30/50 line. co2/voc are unaffected — not what was asked for here, and
-// their existing warn/danger split isn't reported as flapping.
-function classifyEnv(type, value, wasWarn = false) {
+// humidity and co2 apply their hysteresis bands above: a tier already
+// reached uses the inner threshold to decide whether it's really cleared
+// yet; everything else (first reading, or a lower tier) uses the plain
+// line. voc is unaffected — its warn/danger split isn't reported as
+// flapping.
+function classifyEnv(type, value, previous = null) {
   if (typeof value !== 'number') return null;
   if (type === 'humidity') {
     const { warnLow, warnHigh, hysteresis } = ENV_RANGES.humidity;
-    if (wasWarn) {
+    if (previous === 'warn') {
       return (value < warnLow + hysteresis || value > warnHigh - hysteresis) ? 'warn' : 'ok';
     }
     return (value < warnLow || value > warnHigh) ? 'warn' : 'ok';
   }
   if (type === 'co2') {
-    if (value > ENV_RANGES.co2.danger) return 'danger';
-    if (value > ENV_RANGES.co2.warn) return 'warn';
+    const { warn, danger, hysteresis } = ENV_RANGES.co2;
+    const dangerLine = previous === 'danger' ? danger - hysteresis : danger;
+    const warnLine = previous === 'warn' || previous === 'danger' ? warn - hysteresis : warn;
+    if (value > dangerLine) return 'danger';
+    if (value > warnLine) return 'warn';
     return 'ok';
   }
   if (type === 'voc') {
@@ -70,8 +81,8 @@ function classifyEnv(type, value, wasWarn = false) {
 //
 // `previousStatus` — the caller's own persisted `{ humidity, co2, voc }`
 // status from last time (thermostat.js/boiler.js's `rt.envStatus`), so
-// humidity's hysteresis (see ENV_RANGES/classifyEnv's own comments) has
-// something to compare against. Optional and defaults to {} — callers
+// humidity's and co2's hysteresis (see ENV_RANGES/classifyEnv's own
+// comments) has something to compare against. Optional and defaults to {} — callers
 // with no persisted state to track (monitorZones.js, which never alerts
 // on these at all) just get the plain, un-hystereses 30/50 classification,
 // same as before this existed.
@@ -84,7 +95,7 @@ function readEnvironment(zoneId, previousStatus = {}) {
       value,
       updatedAt: r?.updatedAt ?? null,
       sensorOk: value !== null && !r.stale,
-      status: classifyEnv(type, value, previousStatus[type] === 'warn'),
+      status: classifyEnv(type, value, previousStatus[type] ?? null),
     };
   }
   return env;
@@ -92,7 +103,10 @@ function readEnvironment(zoneId, previousStatus = {}) {
 
 // Edge-triggered — push once on the transition into (or out of) a non-'ok'
 // tier, not every tick while it stays there. `rt.envStatus` is a plain
-// object the caller owns and persists across ticks.
+// object the caller owns and persists across ticks. Only thermostat.js
+// calls this: the boiler reads the very same room sensors, and when it
+// alerted too, every CO2/humidity alert arrived twice. It uses
+// rememberEnvironmentStatus() below instead.
 function updateEnvironmentAlerts(zoneLabel, rt, env) {
   const LABEL = { humidity: 'Humidity', co2: 'CO2', voc: 'VOC' };
   const UNIT = { humidity: '%', co2: 'ppm', voc: '' };
@@ -114,4 +128,13 @@ function updateEnvironmentAlerts(zoneLabel, rt, env) {
   }
 }
 
-module.exports = { ENV_RANGES, classifyEnv, readEnvironment, updateEnvironmentAlerts };
+// Keeps `rt.envStatus` current (the hysteresis needs last tick's status)
+// without sending anything — for a second plant reading sensors that
+// thermostat.js already alerts on.
+function rememberEnvironmentStatus(rt, env) {
+  for (const type of ['humidity', 'co2', 'voc']) {
+    if (env[type].status !== null) rt.envStatus[type] = env[type].status;
+  }
+}
+
+module.exports = { ENV_RANGES, classifyEnv, readEnvironment, updateEnvironmentAlerts, rememberEnvironmentStatus };

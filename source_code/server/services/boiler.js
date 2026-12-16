@@ -87,7 +87,7 @@ const astro       = require('./astro');
 const climateGate = require('./climateGate');
 const scheduleUtil = require('./scheduleUtil');
 const settingsSvc = require('./settings');
-const { readEnvironment, updateEnvironmentAlerts } = require('./envSensors');
+const { readEnvironment, rememberEnvironmentStatus } = require('./envSensors');
 const { sendPush } = require('./mail');
 
 // 3°F total swing — matches thermostat.js's DEADBAND_F exactly (both plants
@@ -249,7 +249,9 @@ async function tick() {
     const currentTemp = typeof reading?.value === 'number' && !reading.stale ? reading.value : null;
 
     updateSafetyState(zone, rt, currentTemp);
-    updateEnvironmentAlerts(zone.label, rt, readEnvironment(zone.id, rt.envStatus));
+    // No pushes from here: these are the same room sensors thermostat.js
+    // already alerts on (see envSensors.js's updateEnvironmentAlerts).
+    rememberEnvironmentStatus(rt, readEnvironment(zone.id, rt.envStatus));
 
     // Manual "force heat on now" override (see thermostat.js's
     // setManualHeat()) — restricted to one person server-side (server/api/
